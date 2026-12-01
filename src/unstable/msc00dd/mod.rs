@@ -31,7 +31,7 @@ use crate::state::hamt_root::StateHamtKey;
 /// Wire profile for the BLAKE3-keyed `MTHN\x01` CHAMP Merkle root used by
 /// `state_digest`. This does not describe `state_lthash`, which is a separate
 /// `LtHash16` lattice digest.
-pub const MTHN_V1_PROFILE: &str = "mthn:v1";
+pub const MTHN_BLAKE3_V1_PROFILE: &str = "mthn-blake3:v1";
 
 /// How the wire CHAMP root is keyed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +248,7 @@ pub fn commitment_from_checkpoint(
             state_lthash: checkpoint.lattice.digest(),
             state_digest: checkpoint.root.structural_hash,
             state_digest_key: key,
-            state_digest_profile: MTHN_V1_PROFILE,
+            state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
         },
     })
 }
@@ -711,7 +711,10 @@ mod tests {
         assert_eq!(commitment.room_id, "!epoch1:example.org");
         assert_eq!(commitment.checkpoint_event_id, "$checkpoint:example.org");
         assert_eq!(commitment.commitment.state_digest_key, "!v12:example.org");
-        assert_eq!(commitment.commitment.state_digest_profile, MTHN_V1_PROFILE);
+        assert_eq!(
+            commitment.commitment.state_digest_profile,
+            MTHN_BLAKE3_V1_PROFILE
+        );
         assert_eq!(
             commitment.commitment.state_digest,
             fresh_root.structural_hash
@@ -762,7 +765,7 @@ mod tests {
                 "!v12:example.org",
                 None,
                 "!v12:example.org",
-                MTHN_V1_PROFILE,
+                MTHN_BLAKE3_V1_PROFILE,
             ),
             Ok(())
         );
@@ -771,7 +774,7 @@ mod tests {
                 "!v12:example.org",
                 None,
                 "!chosen:example.org",
-                MTHN_V1_PROFILE,
+                MTHN_BLAKE3_V1_PROFILE,
             ),
             Err(CommitmentError::DigestKeyNotPinned)
         );
@@ -786,7 +789,7 @@ mod tests {
                 state_lthash: [1; 32],
                 state_digest: [2; 32],
                 state_digest_key: "!v12:example.org".to_string(),
-                state_digest_profile: MTHN_V1_PROFILE,
+                state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
             },
         };
 
@@ -795,7 +798,7 @@ mod tests {
                 "!epoch1:example.org",
                 Some(&previous),
                 "!v12:example.org",
-                MTHN_V1_PROFILE,
+                MTHN_BLAKE3_V1_PROFILE,
             ),
             Ok(())
         );
@@ -804,7 +807,7 @@ mod tests {
                 "!epoch1:example.org",
                 Some(&previous),
                 "!chosen:example.org",
-                MTHN_V1_PROFILE,
+                MTHN_BLAKE3_V1_PROFILE,
             ),
             Err(CommitmentError::DigestKeyNotPinned)
         );
@@ -819,7 +822,7 @@ mod tests {
                 state_lthash: [1; 32],
                 state_digest: [2; 32],
                 state_digest_key: "!v12:example.org".to_string(),
-                state_digest_profile: MTHN_V1_PROFILE,
+                state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
             },
         };
 
