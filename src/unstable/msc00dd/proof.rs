@@ -44,67 +44,70 @@ pub fn verify_state_proof(
     state_key: &str,
     proof_nodes: &[&[u8]],
 ) -> Result<Option<String>, ProofError> {
+    if proof_nodes.len() > HAMT_MAX_DEPTH {
+        return Err(ProofError::TooManyNodes);
+    }
+    if proof_nodes.is_empty() {
+        return Err(ProofError::Truncated);
+    }
+
     let key: StateHamtKey = (EventType::from(event_type), state_key.to_string());
     let route = key_path_hash(structural_key, &key);
     let mut expected = state_digest;
 
     for (depth, bytes) in proof_nodes.iter().enumerate() {
-        if depth > HAMT_MAX_DEPTH {
-            return Err(ProofError::TooManyNodes);
-        }
-
         let persisted = PersistedInternalNode::<StateHamtKey, String>::decode_v1_unverified(bytes)
             .map_err(ProofError::Invalid)?;
         let node = persisted
             .into_hamt_node_verified(structural_key, expected)
             .map_err(ProofError::Invalid)?;
 
-        if depth == HAMT_MAX_DEPTH {
-            if !node.is_collision() {
-                return Err(ProofError::InvalidTerminalShape);
-            }
-            return finish(&node.leaves, &key, depth, proof_nodes.len());
-        }
-        if node.is_collision() {
+        // `msc00dc:v1` has no collision nodes. A single-leaf node below the
+        // root must have been collapsed into its parent.
+        if node.is_collision() || (depth > 0 && node.leaves.len() == 1 && node.children.is_empty())
+        {
             return Err(ProofError::InvalidTerminalShape);
         }
 
         let slot = slot_at(&route, depth);
+        if depth.saturating_add(1) == HAMT_MAX_DEPTH && (node.datamap | node.nodemap) & !0b11 != 0 {
+            return Err(ProofError::InvalidTerminalShape);
+        }
         let bit = 1_u32 << slot;
 
         if node.nodemap & bit != 0 {
+            if depth.saturating_add(1) == HAMT_MAX_DEPTH {
+                return Err(ProofError::InvalidTerminalShape);
+            }
             let child_index = bitmap_index(node.nodemap, slot);
             expected = node.children[child_index].structural_hash();
             continue;
         }
 
-        if node.datamap & bit != 0 {
-            let leaf_index = bitmap_index(node.datamap, slot);
-            return Ok(match &node.leaves[leaf_index] {
-                (leaf_key, value) if leaf_key == &key => Some(value.clone()),
-                _ => None,
-            });
+        // Terminal path: an inlined leaf at `slot` or an empty slot.
+        if depth.saturating_add(1) != proof_nodes.len() {
+            return Err(ProofError::TrailingNodes);
         }
 
-        return finish(&node.leaves, &key, depth, proof_nodes.len());
+        if node.datamap & bit != 0 {
+            let leaf_index = bitmap_index(node.datamap, slot);
+            let (leaf_key, value) = &node.leaves[leaf_index];
+            if leaf_key == &key {
+                return Ok(Some(value.clone()));
+            }
+            // Defense in depth: a different inlined key must legitimately
+            // route to this slot, not be stuffed into the wrong bitmap slot.
+            let leaf_route = key_path_hash(structural_key, leaf_key);
+            if slot_at(&leaf_route, depth) != slot {
+                return Err(ProofError::Invalid("inlined leaf routed to wrong slot"));
+            }
+            return Ok(None);
+        }
+
+        return Ok(None);
     }
 
     Err(ProofError::Truncated)
-}
-
-fn finish(
-    leaves: &[(StateHamtKey, String)],
-    key: &StateHamtKey,
-    depth: usize,
-    proof_len: usize,
-) -> Result<Option<String>, ProofError> {
-    if depth.saturating_add(1) != proof_len {
-        return Err(ProofError::TrailingNodes);
-    }
-    Ok(leaves
-        .iter()
-        .find(|(leaf_key, _)| leaf_key == key)
-        .map(|(_, value)| value.clone()))
 }
 
 fn bitmap_index(bitmap: u32, slot: usize) -> usize {
@@ -233,6 +236,43 @@ mod tests {
             ),
             Err(ProofError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn rejects_trailing_nodes_after_an_included_leaf() {
+        let structural_key = b"!room:example.org";
+        let (_, root) = build_hamt_root_handle(structural_key, &LtHash::ZERO, entries());
+        let alice = key("m.room.member", "@alice:example.org");
+        let mut proof = proof_nodes(root.as_ref(), structural_key, &alice);
+        proof.push(vec![0_u8; 4]);
+        let proof_refs: Vec<&[u8]> = proof.iter().map(Vec::as_slice).collect();
+
+        assert_eq!(
+            verify_state_proof(
+                structural_key,
+                root.structural_hash,
+                "m.room.member",
+                "@alice:example.org",
+                &proof_refs,
+            ),
+            Err(ProofError::TrailingNodes)
+        );
+    }
+
+    #[test]
+    fn rejects_more_nodes_than_the_routing_depth() {
+        let nodes = vec![&[][..]; HAMT_MAX_DEPTH.saturating_add(1)];
+
+        assert_eq!(
+            verify_state_proof(
+                b"!room:example.org",
+                [0; 32],
+                "m.room.member",
+                "@alice:example.org",
+                &nodes,
+            ),
+            Err(ProofError::TooManyNodes)
+        );
     }
 
     #[test]
