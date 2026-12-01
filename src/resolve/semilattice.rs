@@ -445,7 +445,7 @@ where
     let sort_set = inputs.conflicted_events;
 
     // Coordinate Projection Phase (Mainline distance mapping)
-    let mainline = build_mainline(&resolved, &sort_context, &empty_key, inputs.version);
+    let mainline = build_mainline(&resolved, &sort_context, &empty_key, inputs.version, None);
     let mut target_events: alloc::vec::Vec<&LeanEvent<Id, C>> = non_power_events.values().collect();
     let mainline_distances = compute_closest_mainline_positions(
         &mut target_events,

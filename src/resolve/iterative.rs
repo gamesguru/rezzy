@@ -548,6 +548,9 @@ pub struct IterativeInputs<'a, Id, C, K, S1, S2, Spl> {
     pub pl_cache: &'a mut HashMap<Id, i64, Spl>,
     /// Representation of the empty state key.
     pub empty_key: &'a K,
+    /// Optional lineage context for epoch-aware ordering.
+    #[cfg(feature = "unstable-msc00dd")]
+    pub lineage: Option<crate::resolve::sorting::LineageEpoch<'a, Id>>,
 }
 
 impl<'a, Id, C, K, S1, S2, Spl> IterativeInputs<'a, Id, C, K, S1, S2, Spl> {
@@ -567,7 +570,19 @@ impl<'a, Id, C, K, S1, S2, Spl> IterativeInputs<'a, Id, C, K, S1, S2, Spl> {
             version,
             pl_cache,
             empty_key,
+            #[cfg(feature = "unstable-msc00dd")]
+            lineage: None,
         }
+    }
+
+    /// Attaches an experimental lineage context.
+    ///
+    /// Without it, the resolver takes the unchanged non-lineage path.
+    #[cfg(feature = "unstable-msc00dd")]
+    #[must_use]
+    pub fn with_lineage(mut self, lineage: crate::resolve::sorting::LineageEpoch<'a, Id>) -> Self {
+        self.lineage = Some(lineage);
+        self
     }
 }
 
@@ -909,6 +924,7 @@ where
 ///
 /// # Panics
 /// Panics if `version` is [`StateResVersion::V3`].
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_iterative_sort_with_all_caches<
     Id: EventId,
     C: EventContent + Clone,
@@ -932,6 +948,8 @@ where
         version,
         pl_cache,
         empty_key,
+        #[cfg(feature = "unstable-msc00dd")]
+        lineage,
     } = inputs;
     require_legacy_iterative_version(version);
     let original_conflicted_keys =
@@ -971,12 +989,17 @@ where
     merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
     // Step 3: Build the power-level mainline for mainline sort
+    #[cfg(feature = "unstable-msc00dd")]
+    let floor = lineage.as_ref().and_then(|lineage| lineage.floor_event_id);
+    #[cfg(not(feature = "unstable-msc00dd"))]
+    let floor: Option<&Id> = None;
     let mainline = build_mainline_with_cache(
         &resolved,
         &sort_context,
         caches.mainline_cache,
         empty_key,
         version,
+        floor,
     );
 
     // Resolved-state screening pass (V2.1.1+): drop non-power conflicted events
@@ -1002,21 +1025,51 @@ where
     } else {
         non_power_events.values().collect()
     };
+    #[cfg(feature = "unstable-msc00dd")]
+    if let Some(lineage) = &lineage {
+        crate::resolve::sorting::mainline_sort_with_epoch(
+            &mut non_power_list,
+            &mainline,
+            &sort_context,
+            version,
+            lineage,
+        );
+    } else {
+        mainline_sort(&mut non_power_list, &mainline, &sort_context, version);
+    }
+    #[cfg(not(feature = "unstable-msc00dd"))]
     mainline_sort(&mut non_power_list, &mainline, &sort_context, version);
 
     for ev in non_power_list {
-        if event_auth_ok(
-            ev,
-            &resolved,
-            IterativeAuthCheck {
-                auth_context,
-                conflicted_events: sort_set,
-                local_auth_cache,
-                create_ev,
-                version,
-            },
-            false,
-        ) {
+        #[cfg(feature = "unstable-msc00dd")]
+        let (inherited_baseline, lineage_auth_ok) = match &lineage {
+            Some(lineage) => {
+                let inherited = lineage.is_committed_inherited(ev);
+                // An inherited baseline is axiomatically authorized at genesis;
+                // its outbound predecessor auth chain is never re-walked.
+                let permitted = inherited || lineage.auth_events_permitted(ev, auth_context);
+                (inherited, permitted)
+            }
+            None => (false, true),
+        };
+        #[cfg(not(feature = "unstable-msc00dd"))]
+        let (inherited_baseline, lineage_auth_ok) = (false, true);
+
+        if lineage_auth_ok
+            && (inherited_baseline
+                || event_auth_ok(
+                    ev,
+                    &resolved,
+                    IterativeAuthCheck {
+                        auth_context,
+                        conflicted_events: sort_set,
+                        local_auth_cache,
+                        create_ev,
+                        version,
+                    },
+                    false,
+                ))
+        {
             if let Some(sk) = &ev.state_key {
                 let key = (EventType::from(ev.event_type.as_str()), sk.clone());
                 // V2/V2.1 auth-difference events may update working state
@@ -1154,6 +1207,8 @@ where
         version,
         pl_cache,
         empty_key,
+        #[cfg(feature = "unstable-msc00dd")]
+        lineage,
     } = inputs;
     require_legacy_iterative_version(version);
     let derived_conflicted_keys;
@@ -1237,7 +1292,11 @@ where
 
     merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
-    let mainline = build_mainline(&resolved, &sort_context, empty_key, version);
+    #[cfg(feature = "unstable-msc00dd")]
+    let floor = lineage.as_ref().and_then(|lineage| lineage.floor_event_id);
+    #[cfg(not(feature = "unstable-msc00dd"))]
+    let floor: Option<&Id> = None;
+    let mainline = build_mainline(&resolved, &sort_context, empty_key, version, floor);
     // Same resolved-state screening pass (V2.1.1+) as the main path in
     // `resolve_iterative_sort_with_all_caches`: drop non-power conflicted
     // events whose sender is already banned in `resolved` before mainline sort,
@@ -1251,6 +1310,19 @@ where
     // documented mainline ordering.
     let mut non_power_list: alloc::vec::Vec<&LeanEvent<Id, C, K>> =
         non_power_events.values().collect();
+    #[cfg(feature = "unstable-msc00dd")]
+    if let Some(lineage) = &lineage {
+        crate::resolve::sorting::mainline_sort_with_epoch(
+            &mut non_power_list,
+            &mainline,
+            &sort_context,
+            version,
+            lineage,
+        );
+    } else {
+        mainline_sort(&mut non_power_list, &mainline, &sort_context, version);
+    }
+    #[cfg(not(feature = "unstable-msc00dd"))]
     mainline_sort(&mut non_power_list, &mainline, &sort_context, version);
 
     for ev in non_power_list {
@@ -1270,18 +1342,34 @@ where
             });
             continue;
         }
-        let accepted = event_auth_ok(
-            ev,
-            &resolved,
-            IterativeAuthCheck {
-                auth_context,
-                conflicted_events: sort_set,
-                local_auth_cache,
-                create_ev,
-                version,
-            },
-            false,
-        );
+        #[cfg(feature = "unstable-msc00dd")]
+        let (inherited_baseline, lineage_auth_ok) = match &lineage {
+            Some(lineage) => {
+                let inherited = lineage.is_committed_inherited(ev);
+                // An inherited baseline is axiomatically authorized at genesis;
+                // its outbound predecessor auth chain is never re-walked.
+                let permitted = inherited || lineage.auth_events_permitted(ev, auth_context);
+                (inherited, permitted)
+            }
+            None => (false, true),
+        };
+        #[cfg(not(feature = "unstable-msc00dd"))]
+        let (inherited_baseline, lineage_auth_ok) = (false, true);
+
+        let accepted = lineage_auth_ok
+            && (inherited_baseline
+                || event_auth_ok(
+                    ev,
+                    &resolved,
+                    IterativeAuthCheck {
+                        auth_context,
+                        conflicted_events: sort_set,
+                        local_auth_cache,
+                        create_ev,
+                        version,
+                    },
+                    false,
+                ));
         let replaced = if accepted && decides_key(version, conflicted_keys, &key) {
             let old = resolved.get(&key).cloned();
             resolved.insert(key.clone(), ev.event_id.clone());

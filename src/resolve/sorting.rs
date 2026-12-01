@@ -14,9 +14,13 @@
 
 //! Topological and mainline sorting for Matrix state resolution.
 use alloc::collections::{BinaryHeap, VecDeque};
+#[cfg(feature = "unstable-msc00dd")]
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+#[cfg(feature = "unstable-msc00dd")]
+use crate::basespec::event_types::EventType;
 use crate::basespec::event_types::{MAX_POWER_LEVEL_RUST, M_ROOM_POWER_LEVELS};
 use crate::basespec::rezzy_types::{
     EventContent, EventId, EventLike, EventProvider, KahnSortResult, SortPriority, StateResVersion,
@@ -24,6 +28,96 @@ use crate::basespec::rezzy_types::{
 use crate::state::at::SharedState;
 use crate::{FastMap, HashMap};
 use core::hash::BuildHasher;
+
+/// Feature-gated lineage context for epoch-aware mainline ordering.
+///
+/// Only populated when a caller opts in through
+/// [`crate::IterativeInputs::with_lineage`]; all non-lineage resolutions leave
+/// it unset and take the existing code path unchanged.
+#[cfg(feature = "unstable-msc00dd")]
+#[derive(Clone, Copy)]
+pub struct LineageEpoch<'a, Id> {
+    /// Routing identifier of the current successor room.
+    pub current_room_id: &'a str,
+    /// The inherited `$pl_old` or `$create_new` that terminates the mainline.
+    pub floor_event_id: Option<&'a Id>,
+    /// The committed `S_pre` map: `(type, state_key) -> event_id`.
+    pub committed: &'a FastMap<(EventType, String), Id>,
+}
+
+#[cfg(feature = "unstable-msc00dd")]
+impl<Id: EventId> LineageEpoch<'_, Id> {
+    /// Returns whether `event` is a committed entry from a predecessor epoch.
+    #[must_use]
+    pub fn is_committed_inherited<C, E>(&self, event: &E) -> bool
+    where
+        C: EventContent,
+        E: EventLike<Id = Id, Content = C>,
+    {
+        if event.room_id() == Some(self.current_room_id) {
+            return false;
+        }
+        self.committed_entry_matches(event)
+    }
+
+    fn committed_entry_matches<C, E>(&self, event: &E) -> bool
+    where
+        C: EventContent,
+        E: EventLike<Id = Id, Content = C>,
+    {
+        let Some(state_key) = event.state_key() else {
+            return false;
+        };
+        self.committed
+            .get(&(
+                EventType::from(event.event_type().as_ref()),
+                state_key.to_string(),
+            ))
+            .is_some_and(|event_id| event_id == event.event_id())
+    }
+
+    /// Returns whether a cited auth event is legal under lineage rules.
+    ///
+    /// Native citations must be state events other than `m.room.create`.
+    /// Cross-epoch citations must be committed in `S_pre` and must not be a
+    /// create, tombstone, or upgrade event. `None` fails closed.
+    #[must_use]
+    pub fn auth_event_permitted<C, E>(&self, cited: &E) -> bool
+    where
+        C: EventContent,
+        E: EventLike<Id = Id, Content = C>,
+    {
+        let Some(room_id) = cited.room_id() else {
+            return false;
+        };
+        if room_id == self.current_room_id {
+            return cited.state_key().is_some()
+                && EventType::from(cited.event_type().as_ref()) != EventType::RoomCreate;
+        }
+        let event_type = EventType::from(cited.event_type().as_ref());
+        if matches!(event_type, EventType::RoomCreate | EventType::RoomTombstone)
+            || cited.event_type().as_ref() == "m.room.upgrade"
+        {
+            return false;
+        }
+        self.committed_entry_matches(cited)
+    }
+
+    /// Returns whether `event`'s citations are all permitted.
+    #[must_use]
+    pub fn auth_events_permitted<C, E, P>(&self, event: &E, auth_context: &P) -> bool
+    where
+        C: EventContent,
+        E: EventLike<Id = Id, Content = C>,
+        P: EventProvider<Id, C, E>,
+    {
+        event.auth_events().iter().all(|id| {
+            auth_context
+                .get_event(id)
+                .is_some_and(|cited| self.auth_event_permitted(cited))
+        })
+    }
+}
 
 /// Dynamically fetches the sender's power level by inspecting the event's immediate `auth_events`.
 /// Recursive traversal of the auth chain is avoided to prevent bypassing immediate restrictions.
@@ -265,6 +359,7 @@ pub(crate) fn build_mainline<Id, C, E, K>(
     auth_context: &impl EventProvider<Id, C, E>,
     empty_key: &K,
     version: StateResVersion,
+    stop_at: Option<&Id>,
 ) -> Vec<Id>
 where
     Id: EventId,
@@ -282,6 +377,7 @@ where
         &mut FastMap::default(),
         empty_key,
         version,
+        stop_at,
     )
 }
 
@@ -297,6 +393,7 @@ pub(crate) fn build_mainline_with_cache<Id, C, E, K>(
     pl_parent_cache: &mut FastMap<Id, Option<Id>>,
     empty_key: &K,
     version: StateResVersion,
+    stop_at: Option<&Id>,
 ) -> Vec<Id>
 where
     Id: EventId,
@@ -318,6 +415,12 @@ where
             break; // Cycle detected in the power-levels mainline!
         }
         mainline.push(eid.clone());
+
+        // A lineage mainline stops at the inherited floor and never follows its
+        // outbound auth chain into an older predecessor epoch.
+        if stop_at.is_some_and(|floor| floor == &eid) {
+            break;
+        }
 
         // Check cache first
         if let Some(cached) = pl_parent_cache.get(&eid) {
@@ -488,6 +591,75 @@ pub fn mainline_sort<Id, C, E>(
     }
 }
 
+/// Epoch-aware variant of [`mainline_sort`], gated behind `unstable-msc00dd`.
+///
+/// Native successor events keep the production ordering. Inherited events are
+/// placed before every native event so a native conflict on the same state key
+/// wins regardless of `origin_server_ts`.
+///
+/// A lineage caller must populate [`EventLike::room_id`] on every event. An
+/// event with `None` is a bug in the caller's pipeline; it is treated as
+/// inherited so it cannot outrank a native event, and debug builds assert.
+#[cfg(feature = "unstable-msc00dd")]
+pub fn mainline_sort_with_epoch<Id, C, E>(
+    events: &mut [&E],
+    mainline: &[Id],
+    auth_context: &impl EventProvider<Id, C, E>,
+    version: StateResVersion,
+    epoch: &LineageEpoch<'_, Id>,
+) where
+    Id: EventId,
+    C: Clone + EventContent,
+    E: EventLike<Id = Id, Content = C>,
+{
+    let dist = compute_closest_mainline_positions(events, mainline, auth_context, version);
+    let inherited_position = i64::try_from(mainline.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(1);
+
+    let mut decorated: Vec<(&E, i64, bool)> = events
+        .iter()
+        .map(|&event| {
+            let native = if let Some(room_id) = event.room_id() {
+                room_id == epoch.current_room_id || !epoch.is_committed_inherited(event)
+            } else {
+                debug_assert!(
+                    false,
+                    "lineage resolution requires EventLike::room_id on every event"
+                );
+                // Fail closed: an unclassified event goes through normal auth
+                // instead of being treated as an authorized baseline.
+                true
+            };
+            let position = if native {
+                i64::try_from(*dist.get(event.event_id()).unwrap_or(&mainline.len()))
+                    .unwrap_or(i64::MAX)
+            } else {
+                inherited_position
+            };
+            (event, position, native)
+        })
+        .collect();
+
+    decorated.sort_by(|(a, pos_a, native_a), (b, pos_b, native_b)| {
+        match native_a.cmp(native_b) {
+            // `false` (inherited) is applied before `true` (native).
+            Ordering::Equal => match pos_b.cmp(pos_a) {
+                Ordering::Equal => match a.origin_server_ts().cmp(&b.origin_server_ts()) {
+                    Ordering::Equal => a.event_id().cmp(b.event_id()),
+                    ord => ord,
+                },
+                ord => ord,
+            },
+            ord => ord,
+        }
+    });
+
+    for (i, (event, _, _)) in decorated.into_iter().enumerate() {
+        events[i] = event;
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -554,6 +726,7 @@ mod tests {
             &auth_context,
             &alloc::string::String::new(),
             StateResVersion::V2,
+            None,
         );
 
         // A and B should both be in the mainline exactly once.
@@ -839,6 +1012,7 @@ mod tests {
             &mut cache,
             &String::new(),
             StateResVersion::V2,
+            None,
         );
         assert_eq!(ml1, alloc::vec!["PL2", "PL1", "PL0"]);
         assert_eq!(cache.len(), 3, "all 3 PL events must be cached");
@@ -850,6 +1024,7 @@ mod tests {
             &mut cache,
             &String::new(),
             StateResVersion::V2,
+            None,
         );
         assert_eq!(ml2, ml1, "cached mainline must match original");
     }
@@ -943,5 +1118,167 @@ mod tests {
                 alloc::string::String::from("$msg")
             ]
         );
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    #[test]
+    fn lineage_mainline_stops_at_the_floor() {
+        use crate::basespec::event_types::M_ROOM_POWER_LEVELS;
+
+        let mut auth_context = HashMap::new();
+        for (id, parent) in [
+            ("PL3", Some("PL2")),
+            ("PL2", Some("PL1")),
+            ("PL1", Some("PL0")),
+            ("PL0", None),
+        ] {
+            let mut event = pl_event(id);
+            event.event_type = M_ROOM_POWER_LEVELS.to_string();
+            if let Some(parent) = parent {
+                event.auth_events = alloc::vec![parent.to_string()];
+            }
+            auth_context.insert(id.to_string(), event);
+        }
+        let mut resolved = SharedState::new();
+        resolved.insert(
+            (
+                crate::basespec::event_types::EventType::from(M_ROOM_POWER_LEVELS),
+                String::new(),
+            ),
+            "PL3".to_string(),
+        );
+
+        let mainline = build_mainline(
+            &resolved,
+            &auth_context,
+            &String::new(),
+            StateResVersion::V2,
+            Some(&"PL1".to_string()),
+        );
+
+        assert_eq!(
+            mainline,
+            alloc::vec![
+                alloc::string::String::from("PL3"),
+                alloc::string::String::from("PL2"),
+                alloc::string::String::from("PL1")
+            ]
+        );
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    #[test]
+    fn lineage_auth_rules_require_committed_cross_epoch_entries() {
+        use crate::basespec::event_types::{EventType, M_ROOM_CREATE, M_ROOM_MEMBER};
+        use crate::basespec::rezzy_types::RoomId;
+
+        const CURRENT: &str = "!epoch2:example.org";
+        const EPOCH0: &str = "!epoch0:example.org";
+
+        let mut committed = FastMap::default();
+        committed.insert(
+            (EventType::RoomMember, String::new()),
+            "$join-epoch0".to_string(),
+        );
+        let epoch = LineageEpoch {
+            current_room_id: CURRENT,
+            floor_event_id: None,
+            committed: &committed,
+        };
+
+        let inherited = LeanEvent::<String> {
+            event_id: "$join-epoch0".into(),
+            event_type: M_ROOM_MEMBER.into(),
+            state_key: Some(String::new()),
+            room_id: Some(RoomId::new(EPOCH0)),
+            ..Default::default()
+        };
+        let uncommitted = LeanEvent::<String> {
+            event_id: "$other-epoch0".into(),
+            event_type: M_ROOM_MEMBER.into(),
+            state_key: Some(String::new()),
+            room_id: Some(RoomId::new(EPOCH0)),
+            ..Default::default()
+        };
+        let native_create = LeanEvent::<String> {
+            event_id: "$create".into(),
+            event_type: M_ROOM_CREATE.into(),
+            state_key: Some(String::new()),
+            room_id: Some(RoomId::new(CURRENT)),
+            ..Default::default()
+        };
+        let unknown_room = LeanEvent::<String> {
+            event_id: "$unknown".into(),
+            event_type: M_ROOM_MEMBER.into(),
+            state_key: Some(String::new()),
+            room_id: None,
+            ..Default::default()
+        };
+
+        assert!(epoch.is_committed_inherited(&inherited));
+        assert!(!epoch.is_committed_inherited(&uncommitted));
+        assert!(epoch.auth_event_permitted(&inherited));
+        assert!(!epoch.auth_event_permitted(&uncommitted));
+        assert!(!epoch.auth_event_permitted(&native_create));
+        assert!(!epoch.auth_event_permitted(&unknown_room));
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    #[test]
+    fn epoch_sort_applies_inherited_state_before_native() {
+        use crate::basespec::event_types::{EventType, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS};
+        use crate::basespec::rezzy_types::RoomId;
+        use alloc::string::ToString;
+
+        const CURRENT: &str = "!epoch2:example.org";
+        const EPOCH0: &str = "!epoch0:example.org";
+        const PL_OLD: &str = "$pl-old:example.org";
+
+        let make = |id: &str, event_type: &str, room_id: &str, ts: u64| LeanEvent::<String> {
+            event_id: id.into(),
+            event_type: event_type.into(),
+            state_key: Some(String::new()),
+            sender: "@alice:example.org".into(),
+            origin_server_ts: ts,
+            room_id: Some(RoomId::new(room_id)),
+            ..Default::default()
+        };
+
+        let mut auth_context = HashMap::new();
+        let mut pl_old = make(PL_OLD, M_ROOM_POWER_LEVELS, EPOCH0, 1);
+        pl_old.auth_events = alloc::vec![];
+        let mut inherited_join = make("$join-epoch0:example.org", M_ROOM_MEMBER, EPOCH0, u64::MAX);
+        inherited_join.auth_events = alloc::vec![PL_OLD.into()];
+        let mut native_ban = make("$ban:example.org", M_ROOM_MEMBER, CURRENT, 0);
+        native_ban.auth_events = alloc::vec![PL_OLD.into()];
+        auth_context.insert(pl_old.event_id.clone(), pl_old.clone());
+        auth_context.insert(inherited_join.event_id.clone(), inherited_join.clone());
+        auth_context.insert(native_ban.event_id.clone(), native_ban.clone());
+
+        let mainline = alloc::vec![PL_OLD.to_string()];
+        let mut committed = FastMap::default();
+        committed.insert(
+            (EventType::RoomMember, String::new()),
+            "$join-epoch0:example.org".to_string(),
+        );
+        committed.insert(
+            (EventType::RoomPowerLevels, String::new()),
+            PL_OLD.to_string(),
+        );
+        let mut events = alloc::vec![&native_ban, &inherited_join];
+        mainline_sort_with_epoch(
+            &mut events,
+            &mainline,
+            &auth_context,
+            StateResVersion::V2,
+            &LineageEpoch {
+                current_room_id: CURRENT,
+                floor_event_id: Some(&PL_OLD.to_string()),
+                committed: &committed,
+            },
+        );
+
+        assert_eq!(events[0].event_id, "$join-epoch0:example.org");
+        assert_eq!(events[1].event_id, "$ban:example.org");
     }
 }
