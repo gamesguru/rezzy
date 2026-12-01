@@ -1282,9 +1282,11 @@ where
         let inherited =
             lineage.is_committed_state_entry(key.0.clone(), key.1.as_ref(), &inherited_id);
         let value = if inherited {
-            resolved.get(&key).cloned().unwrap_or(inherited_id)
-        } else if resolved.get(&key).is_some_and(&is_native) {
-            resolved.get(&key).expect("checked above").clone()
+            resolved
+                .get(&key)
+                .filter(|id| is_native(id))
+                .cloned()
+                .unwrap_or(inherited_id)
         } else {
             inherited_id
         };
@@ -2471,6 +2473,34 @@ mod tests {
         }
 
         #[test]
+        fn final_merge_only_lets_native_events_replace_inherited_baselines() {
+            let key = (EventType::from(M_ROOM_TOPIC), String::new());
+            let mut unconflicted = SharedState::new();
+            unconflicted.insert(key.clone(), "$topic-old:example.org".to_string());
+
+            let mut resolved = SharedState::new();
+            resolved.insert(key.clone(), "$topic-old-other:example.org".to_string());
+            let mut committed = FastMap::default();
+            committed.insert(key.clone(), "$topic-old:example.org".to_string());
+            let lineage = LineageEpoch {
+                current_room_id: CURRENT,
+                floor_event_id: Some(&PL_OLD.to_string()),
+                committed: &committed,
+            };
+            let merged = super::super::merge_final_resolved_with_lineage(
+                unconflicted,
+                resolved,
+                &lineage,
+                |_: &String| false,
+            );
+            assert_eq!(
+                merged.get(&key).map(String::as_str),
+                Some("$topic-old:example.org"),
+                "a non-native resolved value must not displace the baseline"
+            );
+        }
+
+        #[test]
         fn banned_epoch0_sender_keeps_committed_baseline_state() {
             let (unconflicted, mut auth_context, mut committed) = base();
             let mut ban = ev(
@@ -2605,6 +2635,31 @@ mod tests {
                     .get(&(EventType::from(M_ROOM_MEMBER), BOB.to_string()))
                     .map(String::as_str),
                 Some("$ban-unconflicted:example.org")
+            );
+        }
+
+        #[test]
+        fn native_unconflicted_state_keeps_final_merge_precedence() {
+            let key = (EventType::from(M_ROOM_TOPIC), String::new());
+            let mut unconflicted = SharedState::new();
+            unconflicted.insert(key.clone(), "$native-agreed".to_string());
+            let mut resolved = SharedState::new();
+            resolved.insert(key.clone(), "$native-auth-diff".to_string());
+            let committed = FastMap::default();
+            let lineage = LineageEpoch {
+                current_room_id: CURRENT,
+                floor_event_id: Some(&PL_OLD.to_string()),
+                committed: &committed,
+            };
+
+            let final_state =
+                merge_final_resolved_with_lineage(unconflicted, resolved, &lineage, |id| {
+                    id.starts_with("$native-")
+                });
+
+            assert_eq!(
+                final_state.get(&key).map(String::as_str),
+                Some("$native-agreed")
             );
         }
 

@@ -7,10 +7,13 @@
 
 use alloc::string::{String, ToString};
 
-use crate::basespec::event_types::EventType;
+use crate::basespec::event_types::{EventType, M_ROOM_CREATE, M_ROOM_TOMBSTONE};
 use crate::hamt::{HamtVisitError, NodeResolver};
 use crate::resolve::sorting::LineageEpoch;
-use crate::unstable::msc00dd::{PredecessorCommitment, RemovedState, MTHN_BLAKE3_V1_PROFILE};
+use crate::unstable::msc00dd::epoch::M_ROOM_UPGRADE;
+use crate::unstable::msc00dd::{
+    LtHashStream, PredecessorCommitment, RemovedState, StateEntry, MTHN_BLAKE3_V1_PROFILE,
+};
 use crate::FastMap;
 
 /// Why a verified lineage epoch could not be built.
@@ -28,6 +31,8 @@ pub enum LineageBuildError {
     ResolverFailed,
     /// The root or a child was malformed.
     InvalidTree(&'static str),
+    /// `S_pre` contains an entry excluded by the protocol.
+    ExcludedEntryPresent,
 }
 
 /// A verified successor view that owns the committed map.
@@ -75,13 +80,32 @@ impl VerifiedLineage {
         }
 
         let mut committed = FastMap::default();
+        let mut stream = LtHashStream::new();
+        let mut excluded_entry_present = false;
         checkpoint
             .root
             .visit_entries(resolver, &mut |key, value| {
+                let event_type = key.0.as_str();
+                let state_key = key.1.as_str();
+                if state_key.is_empty()
+                    && matches!(
+                        event_type,
+                        M_ROOM_CREATE | M_ROOM_TOMBSTONE | M_ROOM_UPGRADE
+                    )
+                {
+                    excluded_entry_present = true;
+                }
+                stream.insert(StateEntry::new(event_type, state_key, value));
                 committed.insert(key.clone(), value.clone());
                 Ok::<(), ()>(())
             })
             .map_err(|error| map_visit_error(&error))?;
+        if excluded_entry_present {
+            return Err(LineageBuildError::ExcludedEntryPresent);
+        }
+        if !stream.matches(&commitment.commitment.state_lthash) {
+            return Err(LineageBuildError::LthashMismatch);
+        }
 
         let floor_event_id = committed
             .get(&(EventType::RoomPowerLevels, String::new()))
@@ -231,5 +255,46 @@ mod tests {
         )
         .expect_err("mismatched digest must be rejected");
         assert_eq!(error, LineageBuildError::DigestMismatch);
+    }
+
+    #[test]
+    fn rejects_lattice_that_does_not_match_walked_entries() {
+        let (mut removed, mut commitment) = checkpoint(&[ALICE]);
+        // Keep the commitment self-consistent with the supplied lattice, but
+        // make both disagree with the entries actually stored in the root.
+        let (other, other_commitment) = checkpoint(&[PL]);
+        removed.lattice = other.lattice;
+        commitment.commitment.state_lthash = other_commitment.commitment.state_lthash;
+
+        let error = VerifiedLineage::from_removed_state(
+            "!epoch1:example.org",
+            "$create-new:example.org",
+            &removed,
+            &commitment,
+            &mut no_resolver,
+        )
+        .expect_err("a stale lattice must not pass verification");
+        assert_eq!(error, LineageBuildError::LthashMismatch);
+    }
+
+    #[test]
+    fn rejects_unstripped_excluded_state() {
+        let excluded = [
+            StateEntry::new("m.room.create", "", "$create-old:example.org"),
+            StateEntry::new("m.room.tombstone", "", "$tombstone-old:example.org"),
+            StateEntry::new("m.room.upgrade", "", "$upgrade-old:example.org"),
+        ];
+        for entry in excluded {
+            let (removed, commitment) = checkpoint(&[entry, ALICE]);
+            let error = VerifiedLineage::from_removed_state(
+                "!epoch1:example.org",
+                "$create-new:example.org",
+                &removed,
+                &commitment,
+                &mut no_resolver,
+            )
+            .expect_err("S_pre must exclude the room-wide control entries");
+            assert_eq!(error, LineageBuildError::ExcludedEntryPresent);
+        }
     }
 }
