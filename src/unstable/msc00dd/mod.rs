@@ -16,6 +16,7 @@
 //! tests pin the wire semantics before the room-version code depends on them.
 
 pub mod epoch;
+pub mod lineage;
 pub mod proof;
 pub mod sorting;
 
