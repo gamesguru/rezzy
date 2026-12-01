@@ -12,15 +12,18 @@ use crate::hamt::{HamtVisitError, NodeResolver};
 use crate::resolve::sorting::LineageEpoch;
 use crate::unstable::msc00dd::epoch::M_ROOM_UPGRADE;
 use crate::unstable::msc00dd::{
-    LtHashStream, PredecessorCommitment, RemovedState, StateEntry, MTHN_BLAKE3_V1_PROFILE,
+    LtHashStream, PredecessorCommitment, RemovedState, StateEntry,
+    MSC4500_LTHASH16_BLAKE3_V1_PROFILE, MTHN_BLAKE3_V1_PROFILE,
 };
 use crate::FastMap;
 
 /// Why a verified lineage epoch could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineageBuildError {
-    /// The commitment names a different digest profile.
-    ProfileMismatch,
+    /// The commitment names a different `state_digest` profile.
+    DigestProfileMismatch,
+    /// The commitment names a different `state_lthash` profile.
+    LthashProfileMismatch,
     /// The commitment's Merkle root does not match the supplied root.
     DigestMismatch,
     /// The commitment's `LtHash` does not match the supplied lattice.
@@ -66,7 +69,10 @@ impl VerifiedLineage {
         F: NodeResolver<crate::state::hamt_root::StateHamtKey, String, E>,
     {
         if commitment.commitment.state_digest_profile != MTHN_BLAKE3_V1_PROFILE {
-            return Err(LineageBuildError::ProfileMismatch);
+            return Err(LineageBuildError::DigestProfileMismatch);
+        }
+        if commitment.commitment.state_lthash_profile != MSC4500_LTHASH16_BLAKE3_V1_PROFILE {
+            return Err(LineageBuildError::LthashProfileMismatch);
         }
         if commitment.commitment.state_digest != checkpoint.root.structural_hash {
             return Err(LineageBuildError::DigestMismatch);
@@ -255,6 +261,21 @@ mod tests {
         )
         .expect_err("mismatched digest must be rejected");
         assert_eq!(error, LineageBuildError::DigestMismatch);
+    }
+
+    #[test]
+    fn rejects_unknown_state_lthash_profile() {
+        let (removed, mut commitment) = checkpoint(&[ALICE]);
+        commitment.commitment.state_lthash_profile = "lthash16-shake256:v0";
+        let error = VerifiedLineage::from_removed_state(
+            "!epoch1:example.org",
+            "$create-new:example.org",
+            &removed,
+            &commitment,
+            &mut no_resolver,
+        )
+        .expect_err("an unknown accumulator profile must fail closed");
+        assert_eq!(error, LineageBuildError::LthashProfileMismatch);
     }
 
     #[test]

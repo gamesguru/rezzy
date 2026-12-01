@@ -11,6 +11,9 @@
 //!   create events.
 //! - [`LtHashStream`] verifies unordered state chunks in constant memory,
 //!   which is the checkpoint/streaming side of `state_lthash`.
+//! - [`StateCommitment`] names each commitment's wire profile explicitly:
+//!   [`MTHN_BLAKE3_V1_PROFILE`] for `state_digest` and
+//!   [`MSC4500_LTHASH16_BLAKE3_V1_PROFILE`] for `state_lthash`.
 //!
 //! It is intentionally not wired into room creation or federation yet. The
 //! tests pin the wire semantics before the room-version code depends on them.
@@ -34,6 +37,13 @@ use crate::state::hamt_root::StateHamtKey;
 /// `state_digest`. This does not describe `state_lthash`, which is a separate
 /// `LtHash16` lattice digest.
 pub const MTHN_BLAKE3_V1_PROFILE: &str = "mthn-blake3:v1";
+
+/// Wire profile for `state_lthash`: MSC4500's primary `lthash16-blake3-v1`
+/// accumulator.
+///
+/// This names the MSC4500 algorithm identifier, not its internal
+/// `msc4500:lthash16:blake3:v1` domain-separation tag.
+pub const MSC4500_LTHASH16_BLAKE3_V1_PROFILE: &str = "lthash16-blake3-v1";
 
 /// How the wire CHAMP root is keyed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,9 @@ impl<'a> StateEntry<'a> {
 pub struct StateCommitment {
     /// `BLAKE3` digest of the `LtHash16` lattice for `S_pre`.
     pub state_lthash: [u8; 32],
+    /// Wire profile for `state_lthash`, naming the MSC4500 primary
+    /// accumulator algorithm.
+    pub state_lthash_profile: &'static str,
     /// Canonical Merkle/CHAMP root for `S_pre`.
     pub state_digest: StructuralHash,
     /// Public `structural_key` used to build `state_digest`.
@@ -248,6 +261,7 @@ pub fn commitment_from_checkpoint(
         checkpoint_event_id: checkpoint_event_id.to_string(),
         commitment: StateCommitment {
             state_lthash: checkpoint.lattice.digest(),
+            state_lthash_profile: MSC4500_LTHASH16_BLAKE3_V1_PROFILE,
             state_digest: checkpoint.root.structural_hash,
             state_digest_key: key,
             state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
@@ -789,6 +803,7 @@ mod tests {
             checkpoint_event_id: "$checkpoint:example.org".to_string(),
             commitment: StateCommitment {
                 state_lthash: [1; 32],
+                state_lthash_profile: MSC4500_LTHASH16_BLAKE3_V1_PROFILE,
                 state_digest: [2; 32],
                 state_digest_key: "!v12:example.org".to_string(),
                 state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
@@ -822,6 +837,7 @@ mod tests {
             checkpoint_event_id: "$checkpoint:example.org".to_string(),
             commitment: StateCommitment {
                 state_lthash: [1; 32],
+                state_lthash_profile: MSC4500_LTHASH16_BLAKE3_V1_PROFILE,
                 state_digest: [2; 32],
                 state_digest_key: "!v12:example.org".to_string(),
                 state_digest_profile: MTHN_BLAKE3_V1_PROFILE,
