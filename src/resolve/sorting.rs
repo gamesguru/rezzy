@@ -71,12 +71,25 @@ impl<Id: EventId> LineageEpoch<'_, Id> {
         let Some(state_key) = event.state_key() else {
             return false;
         };
+        self.is_committed_state_entry(
+            EventType::from(event.event_type().as_ref()),
+            state_key.as_ref(),
+            event.event_id(),
+        )
+    }
+
+    /// Returns whether this exact state tuple and event ID are committed in
+    /// the predecessor snapshot.
+    #[must_use]
+    pub fn is_committed_state_entry(
+        &self,
+        event_type: EventType,
+        state_key: &str,
+        event_id: &Id,
+    ) -> bool {
         self.committed
-            .get(&(
-                EventType::from(event.event_type().as_ref()),
-                state_key.to_string(),
-            ))
-            .is_some_and(|event_id| event_id == event.event_id())
+            .get(&(event_type, state_key.to_string()))
+            .is_some_and(|committed_id| committed_id == event_id)
     }
 
     /// Returns whether a cited auth event is legal under lineage rules.
@@ -108,13 +121,18 @@ impl<Id: EventId> LineageEpoch<'_, Id> {
 
     /// Returns whether `event`'s citations are all permitted.
     #[must_use]
-    pub fn auth_events_permitted<C, E, P>(&self, event: &E, auth_context: &P) -> bool
+    pub fn auth_events_permitted<C, E, P>(
+        &self,
+        event: &E,
+        auth_context: &P,
+        version: StateResVersion,
+    ) -> bool
     where
         C: EventContent,
         E: EventLike<Id = Id, Content = C>,
         P: EventProvider<Id, C, E>,
     {
-        event.auth_events().iter().all(|id| {
+        event.dag_edges(version).iter().all(|id| {
             auth_context
                 .get_event(id)
                 .is_some_and(|cited| self.auth_event_permitted(cited))
@@ -425,11 +443,14 @@ where
             break;
         }
 
-        // Check cache first
-        if let Some(cached) = pl_parent_cache.get(&eid) {
-            current = None;
-            current.clone_from(cached);
-            continue;
+        // A lineage walk cannot reuse a cache entry built without the same
+        // floor: it may point through the boundary into a predecessor epoch.
+        if stop_at.is_none() {
+            if let Some(cached) = pl_parent_cache.get(&eid) {
+                current = None;
+                current.clone_from(cached);
+                continue;
+            }
         }
 
         // BFS to find the nearest PL ancestor
@@ -439,6 +460,19 @@ where
             let mut visited = crate::FastSet::default();
             while let Some(q_id) = queue.pop_front() {
                 if !visited.insert(q_id) {
+                    continue;
+                }
+                if stop_at.is_some_and(|floor| floor == q_id) {
+                    if auth_context
+                        .get_event(q_id)
+                        .is_some_and(|event| event.event_type().as_ref() == M_ROOM_POWER_LEVELS)
+                    {
+                        found = Some(q_id.clone());
+                        break;
+                    }
+                    // The floor may be `$create_new` when no PL event exists.
+                    // Treat it as a dead end without abandoning other queued
+                    // branches which may contain native PL events.
                     continue;
                 }
                 if let Some(auth_ev) = auth_context.get_event(q_id) {
@@ -453,7 +487,9 @@ where
             }
         }
 
-        pl_parent_cache.insert(eid, found.clone());
+        if stop_at.is_none() {
+            pl_parent_cache.insert(eid, found.clone());
+        }
         current = found;
     }
 
@@ -615,7 +651,16 @@ pub fn mainline_sort_with_epoch<Id, C, E>(
     C: Clone + EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
-    let dist = compute_closest_mainline_positions(events, mainline, auth_context, version);
+    // Only native events need a mainline position. Computing distances for
+    // inherited or invalid foreign events would walk outbound predecessor
+    // auth chains, outside this epoch resolution boundary.
+    let mut native_events: Vec<&E> = events
+        .iter()
+        .copied()
+        .filter(|event| event.room_id() == Some(epoch.current_room_id))
+        .collect();
+    let dist =
+        compute_closest_mainline_positions(&mut native_events, mainline, auth_context, version);
     let inherited_position = i64::try_from(mainline.len())
         .unwrap_or(i64::MAX)
         .saturating_add(1);
@@ -1167,6 +1212,43 @@ mod tests {
 
     #[cfg(feature = "unstable-msc00dd")]
     #[test]
+    fn create_floor_does_not_hide_other_native_mainline_branches() {
+        use crate::basespec::event_types::{M_ROOM_CREATE, M_ROOM_POWER_LEVELS};
+
+        let mut floor = pl_event("$create-new");
+        floor.event_type = M_ROOM_CREATE.to_string();
+        let mut native_pl = pl_event("$pl-native");
+        native_pl.event_type = M_ROOM_POWER_LEVELS.to_string();
+        let mut tip = pl_event("$pl-tip");
+        tip.event_type = M_ROOM_POWER_LEVELS.to_string();
+        tip.auth_events = alloc::vec!["$create-new".to_string(), "$pl-native".to_string()];
+
+        let mut auth_context = HashMap::new();
+        auth_context.insert(floor.event_id.clone(), floor);
+        auth_context.insert(native_pl.event_id.clone(), native_pl);
+        auth_context.insert(tip.event_id.clone(), tip);
+        let mut resolved = SharedState::new();
+        resolved.insert(
+            (
+                crate::basespec::event_types::EventType::from(M_ROOM_POWER_LEVELS),
+                String::new(),
+            ),
+            "$pl-tip".to_string(),
+        );
+
+        let mainline = build_mainline(
+            &resolved,
+            &auth_context,
+            &String::new(),
+            StateResVersion::V2,
+            Some(&"$create-new".to_string()),
+        );
+
+        assert_eq!(mainline, alloc::vec!["$pl-tip", "$pl-native"]);
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    #[test]
     fn lineage_auth_rules_require_committed_cross_epoch_entries() {
         use crate::basespec::event_types::{EventType, M_ROOM_CREATE, M_ROOM_MEMBER};
         use crate::basespec::rezzy_types::RoomId;
@@ -1220,6 +1302,57 @@ mod tests {
         assert!(!epoch.auth_event_permitted(&uncommitted));
         assert!(!epoch.auth_event_permitted(&native_create));
         assert!(!epoch.auth_event_permitted(&unknown_room));
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    #[test]
+    fn lineage_auth_uses_v22_prev_state_edges() {
+        use crate::basespec::event_types::{EventType, M_ROOM_MEMBER};
+        use crate::basespec::rezzy_types::RoomId;
+
+        const CURRENT: &str = "!epoch1:example.org";
+        const PREDECESSOR: &str = "!epoch0:example.org";
+
+        let mut committed = FastMap::default();
+        committed.insert(
+            (EventType::RoomMember, String::new()),
+            "$old-member".to_string(),
+        );
+        let epoch = LineageEpoch {
+            current_room_id: CURRENT,
+            floor_event_id: None,
+            committed: &committed,
+        };
+        let old_member = LeanEvent::<String> {
+            event_id: "$old-member".into(),
+            event_type: M_ROOM_MEMBER.into(),
+            state_key: Some(String::new()),
+            room_id: Some(RoomId::new(PREDECESSOR)),
+            ..Default::default()
+        };
+        let mut auth_context = HashMap::new();
+        auth_context.insert(old_member.event_id.clone(), old_member);
+        let native = LeanEvent::<String> {
+            event_id: "$native-topic".into(),
+            event_type: "m.room.topic".into(),
+            state_key: Some(String::new()),
+            room_id: Some(RoomId::new(CURRENT)),
+            // In the LeanEvent model this vector backs prev_state_events for
+            // V2.2, while remaining auth_events for earlier versions.
+            auth_events: alloc::vec!["$old-member".to_string()],
+            ..Default::default()
+        };
+
+        assert!(epoch.auth_events_permitted::<crate::json::Value, _, _>(
+            &native,
+            &auth_context,
+            StateResVersion::V2_2,
+        ));
+        assert!(epoch.auth_events_permitted::<crate::json::Value, _, _>(
+            &native,
+            &auth_context,
+            StateResVersion::V2,
+        ));
     }
 
     #[cfg(feature = "unstable-msc00dd")]
