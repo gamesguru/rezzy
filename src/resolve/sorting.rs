@@ -54,7 +54,10 @@ impl<Id: EventId> LineageEpoch<'_, Id> {
         C: EventContent,
         E: EventLike<Id = Id, Content = C>,
     {
-        if event.room_id() == Some(self.current_room_id) {
+        let Some(room_id) = event.room_id() else {
+            return false;
+        };
+        if room_id == self.current_room_id {
             return false;
         }
         self.committed_entry_matches(event)
@@ -623,10 +626,6 @@ pub fn mainline_sort_with_epoch<Id, C, E>(
             let native = if let Some(room_id) = event.room_id() {
                 room_id == epoch.current_room_id || !epoch.is_committed_inherited(event)
             } else {
-                debug_assert!(
-                    false,
-                    "lineage resolution requires EventLike::room_id on every event"
-                );
                 // Fail closed: an unclassified event goes through normal auth
                 // instead of being treated as an authorized baseline.
                 true

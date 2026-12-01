@@ -31,6 +31,8 @@
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateKey, StateResVersion};
+#[cfg(feature = "unstable-msc00dd")]
+use crate::basespec::rezzy_types::{EventLike, EventProvider};
 use crate::{
     resolve::sorting::{build_mainline, build_mainline_with_cache, mainline_sort, KahnSortInputs},
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
@@ -1044,10 +1046,12 @@ where
         #[cfg(feature = "unstable-msc00dd")]
         let (inherited_baseline, lineage_auth_ok) = match &lineage {
             Some(lineage) => {
-                let inherited = lineage.is_committed_inherited(ev);
+                let is_native = ev.room_id() == Some(lineage.current_room_id);
+                let inherited = !is_native && lineage.is_committed_inherited(ev);
                 // An inherited baseline is axiomatically authorized at genesis;
                 // its outbound predecessor auth chain is never re-walked.
-                let permitted = inherited || lineage.auth_events_permitted(ev, auth_context);
+                let permitted =
+                    inherited || (is_native && lineage.auth_events_permitted(ev, auth_context));
                 (inherited, permitted)
             }
             None => (false, true),
@@ -1072,9 +1076,20 @@ where
         {
             if let Some(sk) = &ev.state_key {
                 let key = (EventType::from(ev.event_type.as_str()), sk.clone());
+                #[cfg(feature = "unstable-msc00dd")]
+                let blocked_by_native = inherited_baseline
+                    && lineage.as_ref().is_some_and(|lineage| {
+                        resolved.get(&key).is_some_and(|existing_id| {
+                            sort_context.get_event(existing_id).is_some_and(|existing| {
+                                existing.room_id() == Some(lineage.current_room_id)
+                            })
+                        })
+                    });
+                #[cfg(not(feature = "unstable-msc00dd"))]
+                let blocked_by_native = false;
                 // V2/V2.1 auth-difference events may update working state
                 // during checks; their final merge restores unconflicted values.
-                if decides_key(version, caches.conflicted_keys, &key) {
+                if !blocked_by_native && decides_key(version, caches.conflicted_keys, &key) {
                     resolved.insert(key, ev.event_id.clone());
                 }
             }
@@ -1345,18 +1360,32 @@ where
         #[cfg(feature = "unstable-msc00dd")]
         let (inherited_baseline, lineage_auth_ok) = match &lineage {
             Some(lineage) => {
-                let inherited = lineage.is_committed_inherited(ev);
+                let is_native = ev.room_id() == Some(lineage.current_room_id);
+                let inherited = !is_native && lineage.is_committed_inherited(ev);
                 // An inherited baseline is axiomatically authorized at genesis;
                 // its outbound predecessor auth chain is never re-walked.
-                let permitted = inherited || lineage.auth_events_permitted(ev, auth_context);
+                let permitted =
+                    inherited || (is_native && lineage.auth_events_permitted(ev, auth_context));
                 (inherited, permitted)
             }
             None => (false, true),
         };
         #[cfg(not(feature = "unstable-msc00dd"))]
         let (inherited_baseline, lineage_auth_ok) = (false, true);
+        #[cfg(feature = "unstable-msc00dd")]
+        let blocked_by_native = inherited_baseline
+            && lineage.as_ref().is_some_and(|lineage| {
+                resolved.get(&key).is_some_and(|existing_id| {
+                    sort_context
+                        .get_event(existing_id)
+                        .is_some_and(|existing| existing.room_id() == Some(lineage.current_room_id))
+                })
+            });
+        #[cfg(not(feature = "unstable-msc00dd"))]
+        let blocked_by_native = false;
 
-        let accepted = lineage_auth_ok
+        let accepted = !blocked_by_native
+            && lineage_auth_ok
             && (inherited_baseline
                 || event_auth_ok(
                     ev,
@@ -2018,5 +2047,205 @@ mod tests {
             Some("$e9"),
             "replay trace: {trace:?}"
         );
+    }
+
+    #[cfg(feature = "unstable-msc00dd")]
+    mod lineage_tests {
+        use super::*;
+        use crate::basespec::event_types::{
+            M_ROOM_CREATE, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS, M_ROOM_TOPIC,
+        };
+        use crate::basespec::rezzy_types::RoomId;
+        use crate::resolve::sorting::LineageEpoch;
+        use crate::{FastMap, FastSet};
+
+        const CURRENT: &str = "!epoch1:example.org";
+        const PREDECESSOR: &str = "!epoch0:example.org";
+        const ADMIN: &str = "@admin:example.org";
+        const BOB: &str = "@bob:example.org";
+        const CREATE: &str = "$create-new:example.org";
+        const PL_OLD: &str = "$pl-old:example.org";
+        const ADMIN_JOIN: &str = "$admin-join:example.org";
+
+        fn ev(
+            id: &str,
+            event_type: &str,
+            state_key: &str,
+            room_id: &str,
+            ts: u64,
+            auth: &[&str],
+        ) -> LeanEvent {
+            LeanEvent {
+                event_id: id.to_string(),
+                event_type: event_type.to_string(),
+                state_key: Some(state_key.to_string()),
+                sender: ADMIN.to_string(),
+                origin_server_ts: ts,
+                auth_events: auth.iter().map(|id| (*id).to_string()).collect(),
+                room_id: Some(RoomId::new(room_id)),
+                ..Default::default()
+            }
+        }
+
+        fn base() -> (
+            SharedState<String, String>,
+            HashMap<String, LeanEvent>,
+            FastMap<(EventType, String), String>,
+        ) {
+            let mut create = ev(CREATE, M_ROOM_CREATE, "", CURRENT, 1, &[]);
+            create.content = crate::json!({"room_version": "12"});
+            let mut pl_old = ev(PL_OLD, M_ROOM_POWER_LEVELS, "", PREDECESSOR, 1, &[]);
+            pl_old.content = crate::json!({"users": {"@admin:example.org": 100}, "ban": 50});
+            let mut admin_join = ev(ADMIN_JOIN, M_ROOM_MEMBER, ADMIN, PREDECESSOR, 2, &[PL_OLD]);
+            admin_join.content = crate::json!({"membership": MEM_JOIN});
+
+            let mut unconflicted = SharedState::new();
+            unconflicted.insert(
+                (EventType::from(M_ROOM_CREATE), String::new()),
+                CREATE.to_string(),
+            );
+            unconflicted.insert(
+                (EventType::from(M_ROOM_POWER_LEVELS), String::new()),
+                PL_OLD.to_string(),
+            );
+            unconflicted.insert(
+                (EventType::from(M_ROOM_MEMBER), ADMIN.to_string()),
+                ADMIN_JOIN.to_string(),
+            );
+
+            let mut auth_context = HashMap::new();
+            for event in [&create, &pl_old, &admin_join] {
+                auth_context.insert(event.event_id.clone(), event.clone());
+            }
+            let mut committed = FastMap::default();
+            committed.insert(
+                (EventType::RoomPowerLevels, String::new()),
+                PL_OLD.to_string(),
+            );
+            committed.insert(
+                (EventType::RoomMember, ADMIN.to_string()),
+                ADMIN_JOIN.to_string(),
+            );
+            (unconflicted, auth_context, committed)
+        }
+
+        fn resolve(
+            unconflicted: &SharedState<String, String>,
+            conflicted: &HashMap<String, LeanEvent>,
+            auth_context: &HashMap<String, LeanEvent>,
+            committed: &FastMap<(EventType, String), String>,
+        ) -> SharedState<String, String> {
+            let conflicted_keys = FastSet::default();
+            let mut mainline_cache = FastMap::default();
+            let caches = ResolveCaches::new(None, &mut mainline_cache, &conflicted_keys);
+            let mut pl_cache = HashMap::new();
+            resolve_iterative_sort_with_all_caches(
+                IterativeInputs::new(
+                    unconflicted,
+                    conflicted,
+                    auth_context,
+                    StateResVersion::V2,
+                    &mut pl_cache,
+                    &String::new(),
+                )
+                .with_lineage(LineageEpoch {
+                    current_room_id: CURRENT,
+                    floor_event_id: Some(&PL_OLD.to_string()),
+                    committed,
+                }),
+                caches,
+            )
+        }
+
+        #[test]
+        fn inherited_join_does_not_overwrite_native_ban() {
+            let (unconflicted, mut auth_context, mut committed) = base();
+            let mut ban = ev(
+                "$ban:example.org",
+                M_ROOM_MEMBER,
+                BOB,
+                CURRENT,
+                0,
+                &[PL_OLD, ADMIN_JOIN],
+            );
+            ban.content = crate::json!({"membership": MEM_BAN});
+            let mut join = ev(
+                "$bob-join-old:example.org",
+                M_ROOM_MEMBER,
+                BOB,
+                PREDECESSOR,
+                u64::MAX,
+                &[PL_OLD],
+            );
+            join.sender = BOB.to_string();
+            join.content = crate::json!({"membership": MEM_JOIN});
+            auth_context.insert(ban.event_id.clone(), ban.clone());
+            auth_context.insert(join.event_id.clone(), join.clone());
+            committed.insert(
+                (EventType::RoomMember, BOB.to_string()),
+                join.event_id.clone(),
+            );
+
+            let mut conflicted = HashMap::new();
+            conflicted.insert(ban.event_id.clone(), ban.clone());
+            conflicted.insert(join.event_id.clone(), join.clone());
+
+            let resolved = resolve(&unconflicted, &conflicted, &auth_context, &committed);
+
+            assert_eq!(
+                resolved
+                    .get(&(EventType::from(M_ROOM_MEMBER), BOB.to_string()))
+                    .map(String::as_str),
+                Some("$ban:example.org")
+            );
+        }
+
+        #[test]
+        fn uncommitted_predecessor_event_is_rejected() {
+            let (unconflicted, mut auth_context, committed) = base();
+            let mut topic = ev(
+                "$uncommitted-topic:example.org",
+                M_ROOM_TOPIC,
+                "",
+                PREDECESSOR,
+                10,
+                &[PL_OLD],
+            );
+            topic.content = crate::json!({"topic": "old"});
+            auth_context.insert(topic.event_id.clone(), topic.clone());
+            let mut conflicted = HashMap::new();
+            conflicted.insert(topic.event_id.clone(), topic);
+
+            let resolved = resolve(&unconflicted, &conflicted, &auth_context, &committed);
+
+            assert!(!resolved.contains_key(&(EventType::from(M_ROOM_TOPIC), String::new())));
+        }
+
+        #[test]
+        fn missing_room_id_event_is_rejected() {
+            let (unconflicted, mut auth_context, mut committed) = base();
+            let mut topic = ev(
+                "$committed-topic:example.org",
+                M_ROOM_TOPIC,
+                "",
+                CURRENT,
+                10,
+                &[PL_OLD],
+            );
+            // An event matching S_pre still fails closed when its room_id is missing.
+            committed.insert(
+                (EventType::RoomTopic, String::new()),
+                topic.event_id.clone(),
+            );
+            topic.room_id = None;
+            topic.content = crate::json!({"topic": "unknown"});
+            auth_context.insert(topic.event_id.clone(), topic.clone());
+            let mut conflicted = HashMap::new();
+            conflicted.insert(topic.event_id.clone(), topic);
+
+            let resolved = resolve(&unconflicted, &conflicted, &auth_context, &committed);
+
+            assert!(!resolved.contains_key(&(EventType::from(M_ROOM_TOPIC), String::new())));
+        }
     }
 }
