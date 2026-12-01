@@ -122,6 +122,12 @@ impl<'a> EpochDominance<'a> {
     /// Inherited events are pinned to `-1`. A native event follows only its
     /// power-level auth edge; when no mainline ancestor is found it clamps to
     /// the end of the mainline, matching the production sorter's fallback.
+    ///
+    /// This standalone model inspects only the event's immediate `auth_events`,
+    /// which is enough for the fixed vectors. The production
+    /// `get_closest_mainline_event` walk must stop at
+    /// [`MainlineFloor::floor`] (`$pl_old` or `$create_new`) and never follow
+    /// that event's outbound `auth_events` into predecessor epochs.
     #[must_use]
     pub fn mainline_position(&self, event: &LeanEvent) -> i64 {
         if self.is_inherited(event) {
@@ -157,12 +163,19 @@ impl<'a> EpochDominance<'a> {
 
     /// Returns whether a cited `auth_event` is legal across an epoch boundary.
     ///
-    /// The cited event may come from any ancestor epoch. Only its committed
-    /// `(type, state_key) -> event_id` entry and the excluded-type rule matter.
+    /// A native citation must be a state event other than `m.room.create`:
+    /// successor events are authorized against `$create_new` directly and must
+    /// not list it in `auth_events`. An inherited citation may come from any
+    /// ancestor epoch, but only its committed `(type, state_key) -> event_id`
+    /// entry and the excluded-type rule matter.
     #[must_use]
     pub fn auth_event_allowed(&self, cited: &LeanEvent) -> bool {
         if self.is_native(cited) {
-            return true;
+            return cited.state_key.is_some()
+                && !matches!(
+                    EventType::from(cited.event_type.as_str()),
+                    EventType::RoomCreate
+                );
         }
 
         let Some(state_key) = cited.state_key.as_deref() else {
@@ -462,5 +475,40 @@ mod tests {
         assert!(!view.auth_event_allowed(&old_upgrade));
         assert!(is_cross_epoch_auth_type(M_ROOM_MEMBER));
         assert!(!is_cross_epoch_auth_type(M_ROOM_CREATE));
+    }
+
+    #[test]
+    fn native_auth_rejects_create_and_non_state_events() {
+        let mainline = MainlineFloor::new("$create-epoch2:example.org", &[]);
+        let view = view(mainline, &[]);
+        let native_create = event(
+            "$create-epoch2:example.org",
+            M_ROOM_CREATE,
+            "",
+            CURRENT,
+            1,
+            &[],
+        );
+        let mut native_non_state = event(
+            "$message:example.org",
+            "m.room.message",
+            "",
+            CURRENT,
+            2,
+            &[],
+        );
+        native_non_state.state_key = None;
+        let native_member = event(
+            "$member:example.org",
+            M_ROOM_MEMBER,
+            "@alice:example.org",
+            CURRENT,
+            3,
+            &[],
+        );
+
+        assert!(!view.auth_event_allowed(&native_create));
+        assert!(!view.auth_event_allowed(&native_non_state));
+        assert!(view.auth_event_allowed(&native_member));
     }
 }
