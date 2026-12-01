@@ -18,11 +18,13 @@
 pub mod proof;
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::hamt::StructuralHash;
+use crate::basespec::event_types::EventType;
+use crate::hamt::{remove, HamtMutateError, HamtNode, NodeResolver, StructuralHash};
 use crate::incremental::LtHash;
-use crate::state::hamt_root::StateHamtRoot;
+use crate::state::hamt_root::StateHamtKey;
 
 /// Wire profile for an `MSC00DC` `MTHN\x01` Merkle root.
 pub const MSC00DC_V1_PROFILE: &str = "msc00dc:v1";
@@ -98,6 +100,21 @@ pub enum CommitmentError {
     DuplicateExcludedKey,
     /// The successor's digest key is not the one the predecessor pinned.
     DigestKeyNotPinned,
+    /// The HAMT mutation resolver failed.
+    ResolverFailed,
+    /// The HAMT was malformed or exceeded its routing depth.
+    InvalidTree(&'static str),
+}
+
+/// A predecessor root after the excluded state entries were removed.
+#[derive(Debug, Clone)]
+pub struct RemovedState {
+    /// The resulting `S_pre` CHAMP root.
+    pub root: Arc<HamtNode<StateHamtKey, String>>,
+    /// The `S_pre` lattice after subtraction.
+    pub lattice: LtHash,
+    /// Public routing key of the root.
+    pub structural_key: Vec<u8>,
 }
 
 fn state_seed(entry: StateEntry<'_>) -> LtHash {
@@ -142,24 +159,70 @@ pub fn checkpoint_lthash_checked(
     Ok(lattice)
 }
 
-/// Builds a wire commitment from a full predecessor root and a pre-state digest.
+/// Removes the present excluded entries from a pinned predecessor root.
 ///
-/// `pre_state_digest` is the canonical CHAMP root for `S_pre`: the caller must
-/// remove the present excluded entries from the pinned root with CHAMP's
-/// canonical collapse before calling this. This prototype does not rebuild the
-/// tree; it only derives the lattice and carries the digest.
+/// Every removal uses the persistent CHAMP path and its canonical single-entry
+/// collapse. An absent key is a no-op; a present key with a different event id
+/// aborts the whole operation.
 ///
 /// # Errors
-/// Returns [`CommitmentError`] when the digest key is empty, server-local, does
-/// not match the root's structural prefix, or an excluded entry is mismatched.
-pub fn commitment_from_root(
+/// Returns [`CommitmentError`] when an excluded key is duplicated or
+/// mismatched, the resolver fails, or the tree is malformed.
+pub fn remove_excluded_state<F, E>(
+    root: &Arc<HamtNode<StateHamtKey, String>>,
+    structural_key: &[u8],
+    mut lattice: LtHash,
+    excluded: &[StateEntry<'_>],
+    resolver: &mut F,
+) -> Result<RemovedState, CommitmentError>
+where
+    F: NodeResolver<StateHamtKey, String, E>,
+{
+    let mut current = Arc::clone(root);
+    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(excluded.len());
+
+    for entry in excluded {
+        let dedup = (entry.event_type, entry.state_key);
+        if seen.contains(&dedup) {
+            return Err(CommitmentError::DuplicateExcludedKey);
+        }
+        seen.push(dedup);
+
+        let key = (
+            EventType::from(entry.event_type),
+            entry.state_key.to_string(),
+        );
+        let (next, old) = remove(&current, structural_key, &key, resolver)
+            .map_err(|error| map_hamt_error(&error))?;
+
+        match old {
+            Some(found) if found == entry.event_id => {
+                current = next;
+                lattice.sub_seed(&state_seed(*entry));
+            }
+            Some(_) => return Err(CommitmentError::ExcludedEntryMismatch),
+            None => current = next,
+        }
+    }
+
+    Ok(RemovedState {
+        root: current,
+        lattice,
+        structural_key: structural_key.to_vec(),
+    })
+}
+
+/// Builds a wire commitment from a root that already had its excluded entries
+/// removed with [`remove_excluded_state`].
+///
+/// # Errors
+/// Returns [`CommitmentError`] when the digest key is empty, server-local, or
+/// does not match the checkpoint's structural key.
+pub fn commitment_from_checkpoint(
     predecessor_room_id: &str,
     checkpoint_event_id: &str,
-    root: &StateHamtRoot,
-    pre_state_digest: StructuralHash,
+    checkpoint: &RemovedState,
     digest_key: StateDigestKey,
-    excluded: &[StateEntry<'_>],
-    lookup: impl FnMut(&str, &str) -> Option<String>,
 ) -> Result<PredecessorCommitment, CommitmentError> {
     let key = match digest_key {
         StateDigestKey::Public(key) if key.is_empty() => {
@@ -168,7 +231,7 @@ pub fn commitment_from_root(
         StateDigestKey::Public(key) => key,
         StateDigestKey::ServerLocal => return Err(CommitmentError::ServerLocalDigestKey),
     };
-    if key.as_bytes() != root.prefix.as_slice() {
+    if key.as_bytes() != checkpoint.structural_key.as_slice() {
         return Err(CommitmentError::DigestKeyDoesNotMatchRoot);
     }
 
@@ -176,12 +239,22 @@ pub fn commitment_from_root(
         room_id: predecessor_room_id.to_string(),
         checkpoint_event_id: checkpoint_event_id.to_string(),
         commitment: StateCommitment {
-            state_lthash: checkpoint_lthash_checked(root.lattice, excluded, lookup)?.digest(),
-            state_digest: pre_state_digest,
+            state_lthash: checkpoint.lattice.digest(),
+            state_digest: checkpoint.root.structural_hash,
             state_digest_key: key,
             state_digest_profile: MSC00DC_V1_PROFILE,
         },
     })
+}
+
+fn map_hamt_error<E>(error: &HamtMutateError<E>) -> CommitmentError {
+    match error {
+        HamtMutateError::Resolve(_) => CommitmentError::ResolverFailed,
+        HamtMutateError::CorruptNode(reason) => CommitmentError::InvalidTree(reason),
+        HamtMutateError::MaxDepthExceeded { .. } => {
+            CommitmentError::InvalidTree("max depth exceeded")
+        }
+    }
 }
 
 /// Validates that a successor keeps the predecessor's digest key.
@@ -270,7 +343,7 @@ impl LtHashStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hamt::state_group_id_from_lthash;
+    use crate::hamt::{build_hamt_root_handle, HamtNode};
 
     const CREATE: StateEntry<'static> = StateEntry::new("m.room.create", "", "$create:example.org");
     const TOMBSTONE: StateEntry<'static> =
@@ -299,14 +372,30 @@ mod tests {
         }
     }
 
-    fn root(prefix: &[u8], lattice: &LtHash) -> StateHamtRoot {
-        StateHamtRoot {
-            prefix: prefix.to_vec(),
-            room_id: "!epoch1:example.org".to_string(),
-            root_hash: [7; 32],
-            state_group_id: state_group_id_from_lthash(lattice),
-            lattice: *lattice,
-        }
+    fn state_key(entry: StateEntry<'_>) -> StateHamtKey {
+        (
+            EventType::from(entry.event_type),
+            entry.state_key.to_string(),
+        )
+    }
+
+    fn build_root(
+        prefix: &[u8],
+        entries: &[StateEntry<'_>],
+    ) -> (Arc<HamtNode<StateHamtKey, String>>, LtHash) {
+        let lattice = stream(entries).lattice;
+        let (_, root) = build_hamt_root_handle(
+            prefix,
+            &lattice,
+            entries
+                .iter()
+                .map(|entry| (state_key(*entry), entry.event_id.to_string())),
+        );
+        (root, lattice)
+    }
+
+    fn no_resolver(_: &StructuralHash) -> Result<Arc<HamtNode<StateHamtKey, String>>, ()> {
+        panic!("freshly built roots must not need a resolver")
     }
 
     #[test]
@@ -384,18 +473,88 @@ mod tests {
     }
 
     #[test]
+    fn remove_excluded_state_matches_fresh_pre_state() {
+        let prefix = b"!v12:example.org";
+        let full = [CREATE, TOMBSTONE, UPGRADE, ALICE, BOB];
+        let (root, lattice) = build_root(prefix, &full);
+        let removed = remove_excluded_state(
+            &root,
+            prefix,
+            lattice,
+            &[CREATE, TOMBSTONE, UPGRADE],
+            &mut no_resolver,
+        )
+        .expect("present entries remove cleanly");
+        let (fresh_root, fresh_lattice) = build_root(prefix, &[ALICE, BOB]);
+
+        assert_eq!(removed.root.structural_hash, fresh_root.structural_hash);
+        assert_eq!(removed.lattice.digest(), fresh_lattice.digest());
+    }
+
+    #[test]
+    fn remove_excluded_state_skips_absent_entries() {
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[ALICE, BOB]);
+        let removed = remove_excluded_state(
+            &root,
+            prefix,
+            lattice,
+            &[CREATE, TOMBSTONE, UPGRADE],
+            &mut no_resolver,
+        )
+        .expect("absent entries are a no-op");
+
+        assert_eq!(removed.root.structural_hash, root.structural_hash);
+        assert_eq!(removed.lattice.digest(), lattice.digest());
+    }
+
+    #[test]
+    fn remove_excluded_state_rejects_mismatched_event_id() {
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[CREATE, ALICE]);
+        let error = remove_excluded_state(
+            &root,
+            prefix,
+            lattice,
+            &[StateEntry::new(
+                "m.room.create",
+                "",
+                "$different:example.org",
+            )],
+            &mut no_resolver,
+        )
+        .expect_err("a present key with a different event id must abort");
+        assert_eq!(error, CommitmentError::ExcludedEntryMismatch);
+    }
+
+    #[test]
+    fn remove_excluded_state_rejects_duplicate_keys() {
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[CREATE, ALICE]);
+        let error =
+            remove_excluded_state(&root, prefix, lattice, &[CREATE, CREATE], &mut no_resolver)
+                .expect_err("duplicate keys must not remove twice");
+        assert_eq!(error, CommitmentError::DuplicateExcludedKey);
+    }
+
+    #[test]
     fn commitment_carries_explicit_digest_key() {
         let prefix = b"!v12:example.org";
-        let full = stream(&[CREATE, TOMBSTONE, UPGRADE, ALICE, BOB]);
-        let root = root(prefix, &full.lattice);
-        let commitment = commitment_from_root(
+        let (root, lattice) = build_root(prefix, &[CREATE, TOMBSTONE, UPGRADE, ALICE, BOB]);
+        let removed = remove_excluded_state(
+            &root,
+            prefix,
+            lattice,
+            &[CREATE, TOMBSTONE, UPGRADE],
+            &mut no_resolver,
+        )
+        .expect("present entries remove cleanly");
+        let (fresh_root, fresh_lattice) = build_root(prefix, &[ALICE, BOB]);
+        let commitment = commitment_from_checkpoint(
             "!epoch1:example.org",
             "$checkpoint:example.org",
-            &root,
-            [8; 32],
+            &removed,
             StateDigestKey::Public("!v12:example.org".to_string()),
-            &[CREATE, TOMBSTONE, UPGRADE],
-            lookup(&[CREATE, TOMBSTONE, UPGRADE, ALICE, BOB]),
         )
         .expect("public keyed root must be publishable");
 
@@ -406,27 +565,26 @@ mod tests {
             commitment.commitment.state_digest_profile,
             MSC00DC_V1_PROFILE
         );
-        assert_eq!(commitment.commitment.state_digest, [8; 32]);
         assert_eq!(
-            commitment.commitment.state_lthash,
-            stream(&[ALICE, BOB]).digest()
+            commitment.commitment.state_digest,
+            fresh_root.structural_hash
         );
+        assert_eq!(commitment.commitment.state_lthash, fresh_lattice.digest());
     }
 
     #[test]
     fn server_local_digest_key_cannot_be_published() {
-        let full = stream(&[ALICE]);
-        let root = root(b"!v12:example.org", &full.lattice);
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[ALICE]);
+        let removed =
+            remove_excluded_state(&root, prefix, lattice, &[], &mut no_resolver).expect("no-op");
 
         assert_eq!(
-            commitment_from_root(
+            commitment_from_checkpoint(
                 "!epoch1:example.org",
                 "$checkpoint:example.org",
-                &root,
-                [8; 32],
+                &removed,
                 StateDigestKey::ServerLocal,
-                &[],
-                lookup(&[]),
             ),
             Err(CommitmentError::ServerLocalDigestKey)
         );
@@ -434,18 +592,17 @@ mod tests {
 
     #[test]
     fn digest_key_must_match_root_prefix() {
-        let full = stream(&[ALICE]);
-        let root = root(b"!v12:example.org", &full.lattice);
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[ALICE]);
+        let removed =
+            remove_excluded_state(&root, prefix, lattice, &[], &mut no_resolver).expect("no-op");
 
         assert_eq!(
-            commitment_from_root(
+            commitment_from_checkpoint(
                 "!epoch1:example.org",
                 "$checkpoint:example.org",
-                &root,
-                [8; 32],
+                &removed,
                 StateDigestKey::Public("!other:example.org".to_string()),
-                &[],
-                lookup(&[]),
             ),
             Err(CommitmentError::DigestKeyDoesNotMatchRoot)
         );
