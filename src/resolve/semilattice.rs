@@ -440,6 +440,8 @@ where
         create_ev,
         &mut pl_cache,
         inputs.conflicted_keys,
+        #[cfg(feature = "unstable-msc00dd")]
+        None,
     );
 
     let sort_set = inputs.conflicted_events;

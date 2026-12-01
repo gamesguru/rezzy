@@ -270,6 +270,9 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
     create_ev: Option<&LeanEvent<Id, C, K>>,
     pl_cache: &mut HashMap<Id, i64, Spl>,
     conflicted_keys: &crate::FastSet<(EventType, K)>,
+    #[cfg(feature = "unstable-msc00dd")] lineage: Option<
+        &crate::resolve::sorting::LineageEpoch<'_, Id>,
+    >,
 ) where
     Id: EventId,
     S2: BuildHasher,
@@ -280,6 +283,39 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
     K: StateKey,
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
+    #[cfg(feature = "unstable-msc00dd")]
+    let sorted_power_ids = if let Some(lineage) = lineage {
+        // Stop the power graph at the epoch boundary by clearing an inherited
+        // baseline's outbound auth edges, then apply inherited events before
+        // native ones so a native conflict overwrites them.
+        let mut filtered: HashMap<Id, LeanEvent<Id, C, K>> = HashMap::new();
+        for (id, event) in power_events {
+            let mut event = event.clone();
+            if lineage.is_committed_inherited(&event) {
+                event.auth_events.clear();
+            }
+            filtered.insert(id.clone(), event);
+        }
+        let sorted =
+            KahnSortInputs::new(&filtered, sort_context, create_ev, version, pl_cache).sort();
+        let mut inherited = Vec::new();
+        let mut native = Vec::new();
+        for id in sorted {
+            if filtered
+                .get(&id)
+                .is_some_and(|event| lineage.is_committed_inherited(event))
+            {
+                inherited.push(id);
+            } else {
+                native.push(id);
+            }
+        }
+        inherited.extend(native);
+        inherited
+    } else {
+        KahnSortInputs::new(power_events, sort_context, create_ev, version, pl_cache).sort()
+    };
+    #[cfg(not(feature = "unstable-msc00dd"))]
     let sorted_power_ids =
         KahnSortInputs::new(power_events, sort_context, create_ev, version, pl_cache).sort();
     for id in &sorted_power_ids {
@@ -291,18 +327,35 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
         let Some(event) = conflicted_events.get(id).or_else(|| auth_context.get(id)) else {
             continue;
         };
-        if event_auth_ok(
-            event,
-            resolved,
-            IterativeAuthCheck {
-                auth_context,
-                conflicted_events,
-                local_auth_cache,
-                create_ev,
-                version,
-            },
-            true,
-        ) {
+        #[cfg(feature = "unstable-msc00dd")]
+        let (inherited_baseline, lineage_auth_ok) = match lineage {
+            Some(lineage) => {
+                let is_native = event.room_id() == Some(lineage.current_room_id);
+                let inherited = !is_native && lineage.is_committed_inherited(event);
+                let permitted =
+                    inherited || (is_native && lineage.auth_events_permitted(event, auth_context));
+                (inherited, permitted)
+            }
+            None => (false, true),
+        };
+        #[cfg(not(feature = "unstable-msc00dd"))]
+        let (inherited_baseline, lineage_auth_ok) = (false, true);
+
+        let accepted = lineage_auth_ok
+            && (inherited_baseline
+                || event_auth_ok(
+                    event,
+                    resolved,
+                    IterativeAuthCheck {
+                        auth_context,
+                        conflicted_events,
+                        local_auth_cache,
+                        create_ev,
+                        version,
+                    },
+                    true,
+                ));
+        if accepted {
             // Power events are usually state events, but malformed or
             // network-originated input may lack a state_key; skip those
             // rather than panic.
@@ -310,12 +363,22 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
                 continue;
             };
             let key = (EventType::from(event.event_type.as_str()), sk.clone());
+            #[cfg(feature = "unstable-msc00dd")]
+            let blocked_by_native = inherited_baseline
+                && lineage.is_some_and(|lineage| {
+                    resolved.get(&key).is_some_and(|existing_id| {
+                        sort_context.get_event(existing_id).is_some_and(|existing| {
+                            existing.room_id() == Some(lineage.current_room_id)
+                        })
+                    })
+                });
+            #[cfg(not(feature = "unstable-msc00dd"))]
+            let blocked_by_native = false;
             // V2/V2.1 auth-difference events may update working state during
             // checks; their final merge restores unconflicted values.
-            if !decides_key(version, conflicted_keys, &key) {
-                continue;
+            if !blocked_by_native && decides_key(version, conflicted_keys, &key) {
+                resolved.insert(key, event.event_id.clone());
             }
-            resolved.insert(key, event.event_id.clone());
         }
     }
 }
@@ -984,6 +1047,8 @@ where
         create_ev,
         pl_cache,
         caches.conflicted_keys,
+        #[cfg(feature = "unstable-msc00dd")]
+        lineage.as_ref(),
     );
 
     let sort_set = &conflicted_events;
@@ -1820,6 +1885,8 @@ mod tests {
             None,
             &mut pl_cache,
             &conflicted_keys,
+            #[cfg(feature = "unstable-msc00dd")]
+            None,
         );
 
         assert!(
@@ -2053,7 +2120,7 @@ mod tests {
     mod lineage_tests {
         use super::*;
         use crate::basespec::event_types::{
-            M_ROOM_CREATE, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS, M_ROOM_TOPIC,
+            MEM_LEAVE, M_ROOM_CREATE, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS, M_ROOM_TOPIC,
         };
         use crate::basespec::rezzy_types::RoomId;
         use crate::resolve::sorting::LineageEpoch;
@@ -2197,6 +2264,48 @@ mod tests {
                     .get(&(EventType::from(M_ROOM_MEMBER), BOB.to_string()))
                     .map(String::as_str),
                 Some("$ban:example.org")
+            );
+        }
+
+        #[test]
+        fn native_power_event_overwrites_inherited_power_event() {
+            let (unconflicted, mut auth_context, mut committed) = base();
+            let mut old_ban = ev(
+                "$ban-old:example.org",
+                M_ROOM_MEMBER,
+                BOB,
+                PREDECESSOR,
+                u64::MAX,
+                &[PL_OLD, ADMIN_JOIN],
+            );
+            old_ban.content = crate::json!({"membership": MEM_BAN});
+            let mut new_unban = ev(
+                "$unban-new:example.org",
+                M_ROOM_MEMBER,
+                BOB,
+                CURRENT,
+                0,
+                &[PL_OLD, ADMIN_JOIN],
+            );
+            new_unban.content = crate::json!({"membership": MEM_LEAVE});
+            auth_context.insert(old_ban.event_id.clone(), old_ban.clone());
+            auth_context.insert(new_unban.event_id.clone(), new_unban.clone());
+            committed.insert(
+                (EventType::RoomMember, BOB.to_string()),
+                old_ban.event_id.clone(),
+            );
+
+            let mut conflicted = HashMap::new();
+            conflicted.insert(old_ban.event_id.clone(), old_ban);
+            conflicted.insert(new_unban.event_id.clone(), new_unban.clone());
+
+            let resolved = resolve(&unconflicted, &conflicted, &auth_context, &committed);
+
+            assert_eq!(
+                resolved
+                    .get(&(EventType::from(M_ROOM_MEMBER), BOB.to_string()))
+                    .map(String::as_str),
+                Some("$unban-new:example.org")
             );
         }
 
