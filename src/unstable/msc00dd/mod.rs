@@ -17,6 +17,7 @@
 
 pub mod epoch;
 pub mod proof;
+pub mod sorting;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
