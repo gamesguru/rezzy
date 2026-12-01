@@ -62,7 +62,7 @@ pub fn verify_state_proof(
             .into_hamt_node_verified(structural_key, expected)
             .map_err(ProofError::Invalid)?;
 
-        // `msc00dc:v1` has no collision nodes. A single-leaf node below the
+        // `mthn:v1` has no collision nodes. A single-leaf node below the
         // root must have been collapsed into its parent.
         if node.is_collision() || (depth > 0 && node.leaves.len() == 1 && node.children.is_empty())
         {
