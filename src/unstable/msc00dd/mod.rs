@@ -15,6 +15,7 @@
 //! It is intentionally not wired into room creation or federation yet. The
 //! tests pin the wire semantics before the room-version code depends on them.
 
+pub mod epoch;
 pub mod proof;
 
 use alloc::string::{String, ToString};
