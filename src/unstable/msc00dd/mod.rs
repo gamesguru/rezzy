@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::basespec::event_types::EventType;
-use crate::hamt::{remove, HamtMutateError, HamtNode, NodeResolver, StructuralHash};
+use crate::hamt::{insert, remove, HamtMutateError, HamtNode, NodeResolver, StructuralHash};
 use crate::incremental::LtHash;
 use crate::state::hamt_root::StateHamtKey;
 
@@ -247,6 +247,42 @@ pub fn commitment_from_checkpoint(
     })
 }
 
+/// Adds the successor's `(m.room.create, "")` entry to a removed `S_pre` root.
+///
+/// # Errors
+/// Returns [`CommitmentError`] when the resolver fails or the tree is
+/// malformed.
+pub fn insert_successor_create<F, E>(
+    pre: &RemovedState,
+    create_event_id: &str,
+    resolver: &mut F,
+) -> Result<RemovedState, CommitmentError>
+where
+    F: NodeResolver<StateHamtKey, String, E>,
+{
+    let entry = StateEntry::new("m.room.create", "", create_event_id);
+    let key = (
+        EventType::from(entry.event_type),
+        entry.state_key.to_string(),
+    );
+    let (root, _) = insert(
+        &pre.root,
+        &pre.structural_key,
+        key,
+        create_event_id.to_string(),
+        resolver,
+    )
+    .map_err(|error| map_hamt_error(&error))?;
+    let mut lattice = pre.lattice;
+    lattice.add_seed(&state_seed(entry));
+
+    Ok(RemovedState {
+        root,
+        lattice,
+        structural_key: pre.structural_key.clone(),
+    })
+}
+
 fn map_hamt_error<E>(error: &HamtMutateError<E>) -> CommitmentError {
     match error {
         HamtMutateError::Resolve(_) => CommitmentError::ResolverFailed,
@@ -343,7 +379,8 @@ impl LtHashStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hamt::{build_hamt_root_handle, HamtNode};
+    use crate::hamt::{build_hamt_root_handle, HamtNode, NodeRef};
+    use alloc::{format, vec};
 
     const CREATE: StateEntry<'static> = StateEntry::new("m.room.create", "", "$create:example.org");
     const TOMBSTONE: StateEntry<'static> =
@@ -396,6 +433,31 @@ mod tests {
 
     fn no_resolver(_: &StructuralHash) -> Result<Arc<HamtNode<StateHamtKey, String>>, ()> {
         panic!("freshly built roots must not need a resolver")
+    }
+
+    fn routing_slot(route: &StructuralHash, depth: usize) -> usize {
+        let bit_offset = depth.saturating_mul(crate::hamt::HAMT_BRANCH_BITS);
+        let byte_index = bit_offset / 8;
+        let shift = bit_offset % 8;
+        let low = u16::from(route[byte_index]);
+        let high = route
+            .get(byte_index.saturating_add(1))
+            .copied()
+            .map_or(0, u16::from);
+        (usize::from((low | (high << 8)) >> shift)) & 0x1f
+    }
+
+    fn shared_root_slot_keys(prefix: &[u8]) -> (String, String) {
+        let mut seen: Vec<Option<String>> = vec![None; 32];
+        for index in 0..10_000 {
+            let state_key = format!("@user{index}:example.org");
+            let key = (EventType::from("m.room.member"), state_key.clone());
+            let slot = routing_slot(&crate::hamt::key_path_hash(prefix, &key), 0);
+            if let Some(previous) = seen[slot].replace(state_key) {
+                return (previous, seen[slot].clone().expect("just inserted"));
+            }
+        }
+        panic!("no shared root slot found");
     }
 
     #[test]
@@ -506,6 +568,64 @@ mod tests {
 
         assert_eq!(removed.root.structural_hash, root.structural_hash);
         assert_eq!(removed.lattice.digest(), lattice.digest());
+    }
+
+    #[test]
+    fn successor_create_root_matches_fresh_post_create_state() {
+        let prefix = b"!v12:example.org";
+        let new_create = StateEntry::new("m.room.create", "", "$create-new:example.org");
+        let (pre_root, pre_lattice) = build_root(prefix, &[ALICE, BOB]);
+        let pre = RemovedState {
+            root: pre_root,
+            lattice: pre_lattice,
+            structural_key: prefix.to_vec(),
+        };
+        let post = insert_successor_create(&pre, new_create.event_id, &mut no_resolver)
+            .expect("post-create insert must not need a resolver");
+        let (fresh_root, fresh_lattice) = build_root(prefix, &[new_create, ALICE, BOB]);
+
+        assert_eq!(post.root.structural_hash, fresh_root.structural_hash);
+        assert_eq!(post.lattice.digest(), fresh_lattice.digest());
+    }
+
+    #[test]
+    fn remove_excluded_state_resolves_nonresident_children() {
+        let prefix = b"!v12:example.org";
+        let (key_a, key_b) = shared_root_slot_keys(prefix);
+        let entry_a = StateEntry::new("m.room.member", &key_a, "$a:example.org");
+        let entry_b = StateEntry::new("m.room.member", &key_b, "$b:example.org");
+        let (root, lattice) = build_root(prefix, &[entry_a, entry_b]);
+        assert_eq!(root.nodemap.count_ones(), 1);
+
+        let NodeRef::Resolved(child) = &root.children[0] else {
+            panic!("shared root slot must create a resolved child");
+        };
+        let child = Arc::clone(child);
+        let lazy_root = Arc::new(HamtNode {
+            datamap: root.datamap,
+            nodemap: root.nodemap,
+            leaves: root.leaves.clone(),
+            children: vec![NodeRef::Lazy(child.structural_hash)],
+            structural_hash: root.structural_hash,
+        });
+
+        let mut failing =
+            |_: &StructuralHash| -> Result<Arc<HamtNode<StateHamtKey, String>>, ()> { Err(()) };
+        let error = remove_excluded_state(&lazy_root, prefix, lattice, &[entry_a], &mut failing)
+            .expect_err("resolver failure must surface");
+        assert_eq!(error, CommitmentError::ResolverFailed);
+
+        let mut resolving =
+            |_: &StructuralHash| -> Result<Arc<HamtNode<StateHamtKey, String>>, ()> {
+                Ok(Arc::clone(&child))
+            };
+        let removed =
+            remove_excluded_state(&lazy_root, prefix, lattice, &[entry_a], &mut resolving)
+                .expect("resolver-backed removal");
+        let (fresh_root, fresh_lattice) = build_root(prefix, &[entry_b]);
+
+        assert_eq!(removed.root.structural_hash, fresh_root.structural_hash);
+        assert_eq!(removed.lattice.digest(), fresh_lattice.digest());
     }
 
     #[test]
