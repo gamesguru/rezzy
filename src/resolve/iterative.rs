@@ -291,9 +291,10 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
         let mut filtered: HashMap<Id, LeanEvent<Id, C, K>> = HashMap::new();
         for (id, event) in power_events {
             let mut event = event.clone();
-            if lineage.is_committed_inherited(&event) {
-                // `LeanEvent` stores `prev_state_events` in `auth_events`, so
-                // clearing this list drops both edge sets for V2.2.
+            if event.room_id() != Some(lineage.current_room_id) {
+                // Clear every non-native event, including invalid foreign
+                // events, before sorting. `LeanEvent` stores V2.2
+                // `prev_state_events` in this same compatibility vector.
                 event.auth_events.clear();
             }
             filtered.insert(id.clone(), event);
@@ -486,6 +487,7 @@ fn merge_unconflicted_power_events_with_lineage<Id, K>(
     unconflicted_state: &SharedState<Id, K>,
     resolved: &mut SharedState<Id, K>,
     empty_key: &K,
+    lineage: &crate::resolve::sorting::LineageEpoch<'_, Id>,
 ) where
     Id: EventId,
     K: StateKey,
@@ -500,7 +502,8 @@ fn merge_unconflicted_power_events_with_lineage<Id, K>(
         let Some(value) = unconflicted_state.get(&key) else {
             continue;
         };
-        if !resolved.contains_key(&key) {
+        let is_inherited = lineage.is_committed_state_entry(key.0.clone(), key.1.as_ref(), value);
+        if !is_inherited || !resolved.contains_key(&key) {
             resolved.insert(key, value.clone());
         }
     }
@@ -1082,12 +1085,13 @@ where
     let sort_set = &conflicted_events;
 
     #[cfg(feature = "unstable-msc00dd")]
-    if lineage.is_some() {
+    if let Some(lineage) = &lineage {
         merge_unconflicted_power_events_with_lineage(
             version,
             unconflicted_state,
             &mut resolved,
             empty_key,
+            lineage,
         );
     } else {
         merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
@@ -1275,13 +1279,12 @@ where
 {
     let mut final_state = SharedState::new();
     for (key, inherited_id) in unconflicted_state {
-        let resolved_native = resolved.get(&key).is_some_and(&is_native);
         let inherited =
             lineage.is_committed_state_entry(key.0.clone(), key.1.as_ref(), &inherited_id);
-        let value = if inherited && resolved_native {
+        let value = if inherited {
+            resolved.get(&key).cloned().unwrap_or(inherited_id)
+        } else if resolved.get(&key).is_some_and(&is_native) {
             resolved.get(&key).expect("checked above").clone()
-        } else if inherited {
-            resolved.get(&key).unwrap_or(&inherited_id).clone()
         } else {
             inherited_id
         };
@@ -1429,6 +1432,7 @@ where
             let mut event = event.clone();
             if !is_native {
                 event.auth_events.clear();
+                // `LeanEvent` stores V2.2 prev_state_events in auth_events.
             }
             filtered.insert(id.clone(), event);
         }
@@ -1535,12 +1539,13 @@ where
     // --- Non-power phase (with delta tracking) ---
 
     #[cfg(feature = "unstable-msc00dd")]
-    if lineage.is_some() {
+    if let Some(lineage) = &lineage {
         merge_unconflicted_power_events_with_lineage(
             version,
             unconflicted_state,
             &mut resolved,
             empty_key,
+            lineage,
         );
     } else {
         merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
@@ -2465,32 +2470,6 @@ mod tests {
             )
         }
 
-        fn resolve_at_version(
-            unconflicted: &SharedState<String, String>,
-            conflicted: &HashMap<String, LeanEvent>,
-            auth_context: &HashMap<String, LeanEvent>,
-            committed: &FastMap<(EventType, String), String>,
-            version: StateResVersion,
-        ) -> SharedState<String, String> {
-            let mut pl_cache = HashMap::new();
-            resolve_iterative_sort_with_all_caches(
-                IterativeInputs::new(
-                    unconflicted,
-                    conflicted,
-                    auth_context,
-                    version,
-                    &mut pl_cache,
-                    &String::new(),
-                )
-                .with_lineage(LineageEpoch {
-                    current_room_id: CURRENT,
-                    floor_event_id: Some(&PL_OLD.to_string()),
-                    committed,
-                }),
-                ResolveCaches::new(None, &mut FastMap::default(), &FastSet::default()),
-            )
-        }
-
         #[test]
         fn banned_epoch0_sender_keeps_committed_baseline_state() {
             let (unconflicted, mut auth_context, mut committed) = base();
@@ -2683,12 +2662,12 @@ mod tests {
             let mut conflicted = HashMap::new();
             conflicted.insert(malicious_topic.event_id.clone(), malicious_topic);
 
-            let resolved = resolve_at_version(
+            let resolved = resolve_version(
+                StateResVersion::V2_1_1,
                 &unconflicted,
                 &conflicted,
                 &auth_context,
                 &committed,
-                StateResVersion::V2_1_1,
             );
 
             assert_eq!(
