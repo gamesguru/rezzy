@@ -299,13 +299,13 @@ mod tests {
         }
     }
 
-    fn root(prefix: &[u8], lattice: LtHash) -> StateHamtRoot {
+    fn root(prefix: &[u8], lattice: &LtHash) -> StateHamtRoot {
         StateHamtRoot {
             prefix: prefix.to_vec(),
             room_id: "!epoch1:example.org".to_string(),
             root_hash: [7; 32],
-            state_group_id: state_group_id_from_lthash(&lattice),
-            lattice,
+            state_group_id: state_group_id_from_lthash(lattice),
+            lattice: *lattice,
         }
     }
 
@@ -387,7 +387,7 @@ mod tests {
     fn commitment_carries_explicit_digest_key() {
         let prefix = b"!v12:example.org";
         let full = stream(&[CREATE, TOMBSTONE, UPGRADE, ALICE, BOB]);
-        let root = root(prefix, full.lattice);
+        let root = root(prefix, &full.lattice);
         let commitment = commitment_from_root(
             "!epoch1:example.org",
             "$checkpoint:example.org",
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn server_local_digest_key_cannot_be_published() {
         let full = stream(&[ALICE]);
-        let root = root(b"!v12:example.org", full.lattice);
+        let root = root(b"!v12:example.org", &full.lattice);
 
         assert_eq!(
             commitment_from_root(
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn digest_key_must_match_root_prefix() {
         let full = stream(&[ALICE]);
-        let root = root(b"!v12:example.org", full.lattice);
+        let root = root(b"!v12:example.org", &full.lattice);
 
         assert_eq!(
             commitment_from_root(
