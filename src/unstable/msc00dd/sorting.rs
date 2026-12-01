@@ -4,14 +4,19 @@
 //! `compute_closest_mainline_positions` and `mainline_sort` order, but adds the
 //! two lineage rules:
 //!
-//! - inherited events clamp to virtual position `-1` and are applied before
-//!   every native event;
+//! - inherited events sort before every native event;
 //! - the walk stops at the mainline floor (`$pl_old` or `$create_new`) instead
 //!   of following the floor's outbound `auth_events` into predecessor epochs.
+//!
+//! The `mainline` slice uses the production orientation: index `0` is the
+//! resolved/latest power-level event and the last entry is the oldest, which is
+//! the floor. Descending index order therefore applies older events first and
+//! lets the newest (smallest index) win the state key.
 //!
 //! The functions are not called by [`crate::resolve`] yet. They are the
 //! standalone reference the production hook should match.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -19,14 +24,24 @@ use core::hash::BuildHasher;
 
 use crate::basespec::event_types::M_ROOM_POWER_LEVELS;
 use crate::basespec::rezzy_types::LeanEvent;
-use crate::unstable::msc00dd::epoch::{EpochDominance, INHERITED_MAINLINE_POSITION};
+use crate::unstable::msc00dd::epoch::EpochDominance;
 use crate::{FastSet, HashMap};
+
+fn index_to_position(index: usize) -> i64 {
+    i64::try_from(index).unwrap_or(i64::MAX)
+}
+
+fn inherited_position(mainline_len: usize) -> i64 {
+    index_to_position(mainline_len).saturating_add(1)
+}
 
 /// Returns an event's epoch-aware mainline position.
 ///
-/// Inherited events are pinned to `-1`. Native events follow only their
-/// power-level auth edge, stop as soon as they reach a mainline event, and
-/// clamp to `mainline.len()` when no mainline ancestor is reachable.
+/// Inherited events are placed past the oldest mainline entry so they sort
+/// before every native event. Native events follow only power-level auth
+/// edges, stop at the first mainline nodes they reach, and return the closest
+/// (smallest) index. When no mainline ancestor is reachable they clamp to
+/// `mainline.len()`, matching the production sorter.
 #[must_use]
 pub fn mainline_position<S: BuildHasher>(
     view: &EpochDominance<'_>,
@@ -35,11 +50,10 @@ pub fn mainline_position<S: BuildHasher>(
     auth_context: &HashMap<String, LeanEvent, S>,
 ) -> i64 {
     if view.is_inherited(event) {
-        return INHERITED_MAINLINE_POSITION;
+        return inherited_position(mainline.len());
     }
 
-    let floor = mainline.first().map(String::as_str);
-    let mut stack: Vec<&String> = event
+    let mut queue: VecDeque<&String> = event
         .auth_events
         .iter()
         .filter(|id| {
@@ -50,18 +64,17 @@ pub fn mainline_position<S: BuildHasher>(
         })
         .collect();
     let mut visited = FastSet::default();
+    let mut closest: Option<usize> = None;
 
-    while let Some(id) = stack.pop() {
+    while let Some(id) = queue.pop_front() {
         if !visited.insert(id.as_str()) {
             continue;
         }
         if let Some(index) = mainline.iter().position(|candidate| candidate == id) {
-            // Halt at the floor: never follow its outbound auth chain into an
-            // older predecessor epoch.
-            if floor == Some(id.as_str()) {
-                return 0;
-            }
-            return i64::try_from(index).unwrap_or(i64::MAX);
+            closest = Some(closest.map_or(index, |current| current.min(index)));
+            // Never follow a mainline node, especially the floor, into an older
+            // predecessor auth chain.
+            continue;
         }
         let Some(auth_event) = auth_context.get(id) else {
             continue;
@@ -72,20 +85,20 @@ pub fn mainline_position<S: BuildHasher>(
                 .get(parent)
                 .is_some_and(|event| event.event_type == M_ROOM_POWER_LEVELS);
             if on_mainline || is_power {
-                stack.push(parent);
+                queue.push_back(parent);
             }
         }
     }
 
-    i64::try_from(mainline.len()).unwrap_or(i64::MAX)
+    closest.map_or_else(|| index_to_position(mainline.len()), index_to_position)
 }
 
 /// Sorts non-power events under epoch dominance.
 ///
 /// The order matches [`crate::resolve::sorting::mainline_sort`] for same-epoch
-/// events: farther mainline first, then earlier timestamp, then event ID. An
-/// inherited event is applied before every native event, so a native conflict
-/// on the same state key overwrites it regardless of timestamps.
+/// events: farther (larger index) first, then earlier timestamp, then event ID.
+/// An inherited event is applied before every native event, so a native
+/// conflict on the same state key overwrites it regardless of timestamps.
 pub fn mainline_sort<S: BuildHasher>(
     view: &EpochDominance<'_>,
     events: &mut [&LeanEvent],
@@ -208,9 +221,9 @@ mod tests {
             ),
         );
         let mainline = vec![
-            PL_OLD.to_string(),
-            "$pl-native:example.org".to_string(),
             "$pl-native-2:example.org".to_string(),
+            "$pl-native:example.org".to_string(),
+            PL_OLD.to_string(),
         ];
         let view = view(&[]);
 
@@ -232,7 +245,7 @@ mod tests {
 
         assert_eq!(
             mainline_position(&view, &first, &mainline, &auth_context),
-            0
+            2
         );
         assert_eq!(
             mainline_position(&view, &second, &mainline, &auth_context),
@@ -240,7 +253,7 @@ mod tests {
         );
         assert_eq!(
             mainline_position(&view, &third, &mainline, &auth_context),
-            2
+            0
         );
     }
 
@@ -292,6 +305,116 @@ mod tests {
 
         assert_eq!(events[0].event_id, "$topic-earlier:example.org");
         assert_eq!(events[1].event_id, "$topic-later:example.org");
+    }
+
+    fn power_chain_context() -> HashMap<String, LeanEvent> {
+        let mut auth_context: HashMap<String, LeanEvent> = HashMap::default();
+        auth_context.insert(
+            PL_OLD.to_string(),
+            event(PL_OLD, M_ROOM_POWER_LEVELS, EPOCH0, 1, &[]),
+        );
+        auth_context.insert(
+            "$pl-native:example.org".to_string(),
+            event(
+                "$pl-native:example.org",
+                M_ROOM_POWER_LEVELS,
+                CURRENT,
+                2,
+                &[PL_OLD],
+            ),
+        );
+        auth_context.insert(
+            "$pl-native-2:example.org".to_string(),
+            event(
+                "$pl-native-2:example.org",
+                M_ROOM_POWER_LEVELS,
+                CURRENT,
+                3,
+                &["$pl-native:example.org"],
+            ),
+        );
+        auth_context
+    }
+
+    fn tip_first_mainline() -> Vec<String> {
+        vec![
+            "$pl-native-2:example.org".to_string(),
+            "$pl-native:example.org".to_string(),
+            PL_OLD.to_string(),
+        ]
+    }
+
+    #[test]
+    fn newer_tip_event_wins_regardless_of_timestamp() {
+        let mut auth_context = power_chain_context();
+        let mainline = tip_first_mainline();
+        let view = view(&[]);
+        let newer = event(
+            "$topic-newer:example.org",
+            M_ROOM_TOPIC,
+            CURRENT,
+            u64::MAX,
+            &["$pl-native-2:example.org"],
+        );
+        let older = event(
+            "$topic-older:example.org",
+            M_ROOM_TOPIC,
+            CURRENT,
+            0,
+            &["$pl-native:example.org"],
+        );
+        auth_context.insert(newer.event_id.clone(), newer.clone());
+        auth_context.insert(older.event_id.clone(), older.clone());
+        let mut events = vec![&newer, &older];
+
+        mainline_sort(&view, &mut events, &mainline, &auth_context);
+
+        // `older` is farther from the tip (position 1), so it is applied first
+        // and `newer` (position 0), not its timestamp, decides the winner.
+        assert_eq!(events[0].event_id, "$topic-older:example.org");
+        assert_eq!(events[1].event_id, "$topic-newer:example.org");
+    }
+
+    #[test]
+    fn same_epoch_order_matches_the_production_sorter() {
+        let mut auth_context = power_chain_context();
+        let mainline = tip_first_mainline();
+        let view = view(&[]);
+        let tie_a = event("$topic-a:example.org", M_ROOM_TOPIC, CURRENT, 10, &[PL_OLD]);
+        let tie_b = event(
+            "$topic-b:example.org",
+            M_ROOM_TOPIC,
+            CURRENT,
+            10,
+            &["$pl-native:example.org"],
+        );
+        let newest = event(
+            "$topic-c:example.org",
+            M_ROOM_TOPIC,
+            CURRENT,
+            5,
+            &["$pl-native-2:example.org"],
+        );
+        auth_context.insert(tie_a.event_id.clone(), tie_a.clone());
+        auth_context.insert(tie_b.event_id.clone(), tie_b.clone());
+        auth_context.insert(newest.event_id.clone(), newest.clone());
+
+        let mut ours = vec![&tie_a, &tie_b, &newest];
+        let mut production = vec![&tie_a, &tie_b, &newest];
+        mainline_sort(&view, &mut ours, &mainline, &auth_context);
+        crate::resolve::sorting::mainline_sort(
+            &mut production,
+            &mainline,
+            &auth_context,
+            crate::basespec::rezzy_types::StateResVersion::V2,
+        );
+
+        let ours: Vec<_> = ours.iter().map(|event| event.event_id.as_str()).collect();
+        let production: Vec<_> = production
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect();
+        assert_eq!(ours, production);
     }
 
     #[test]
