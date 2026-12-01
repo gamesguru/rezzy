@@ -101,6 +101,8 @@ pub enum CommitmentError {
     DuplicateExcludedKey,
     /// The successor's digest key is not the one the predecessor pinned.
     DigestKeyNotPinned,
+    /// The `S_pre` root still contains `(m.room.create, "")`.
+    CreateAlreadyPresent,
     /// The HAMT mutation resolver failed.
     ResolverFailed,
     /// The HAMT was malformed or exceeded its routing depth.
@@ -250,9 +252,16 @@ pub fn commitment_from_checkpoint(
 
 /// Adds the successor's `(m.room.create, "")` entry to a removed `S_pre` root.
 ///
+/// The caller must pass a root where `(m.room.create, "")` is absent, usually
+/// the output of [`remove_excluded_state`] for the excluded create entry. This
+/// keeps the lattice update equal to `S_pre ∪ {(create, "") -> id}`; an
+/// unstripped root returns [`CommitmentError::CreateAlreadyPresent`] instead
+/// of silently double-counting the old create seed.
+///
 /// # Errors
-/// Returns [`CommitmentError`] when the resolver fails or the tree is
-/// malformed.
+/// Returns [`CommitmentError::CreateAlreadyPresent`] when the root still has a
+/// create entry, [`CommitmentError::ResolverFailed`] when the resolver fails,
+/// or [`CommitmentError::InvalidTree`] for a malformed tree.
 pub fn insert_successor_create<F, E>(
     pre: &RemovedState,
     create_event_id: &str,
@@ -266,7 +275,7 @@ where
         EventType::from(entry.event_type),
         entry.state_key.to_string(),
     );
-    let (root, _) = insert(
+    let (root, old) = insert(
         &pre.root,
         &pre.structural_key,
         key,
@@ -274,6 +283,9 @@ where
         resolver,
     )
     .map_err(|error| map_hamt_error(&error))?;
+    if old.is_some() {
+        return Err(CommitmentError::CreateAlreadyPresent);
+    }
     let mut lattice = pre.lattice;
     lattice.add_seed(&state_seed(entry));
 
@@ -587,6 +599,20 @@ mod tests {
 
         assert_eq!(post.root.structural_hash, fresh_root.structural_hash);
         assert_eq!(post.lattice.digest(), fresh_lattice.digest());
+    }
+
+    #[test]
+    fn successor_create_rejects_an_unstripped_root() {
+        let prefix = b"!v12:example.org";
+        let (root, lattice) = build_root(prefix, &[CREATE, ALICE]);
+        let pre = RemovedState {
+            root,
+            lattice,
+            structural_key: prefix.to_vec(),
+        };
+        let error = insert_successor_create(&pre, "$create-new:example.org", &mut no_resolver)
+            .expect_err("an unstripped root still contains the create entry");
+        assert_eq!(error, CommitmentError::CreateAlreadyPresent);
     }
 
     #[test]

@@ -336,6 +336,52 @@ mod tests {
     }
 
     #[test]
+    fn same_epoch_conflicts_keep_timestamp_and_id_ordering() {
+        let mainline = MainlineFloor::new(PL_OLD, &[]);
+        let view = view(mainline, &[]);
+        let earlier = event(
+            "$topic-earlier:example.org",
+            M_ROOM_TOPIC,
+            "",
+            CURRENT,
+            10,
+            &[PL_OLD],
+        );
+        let later = event(
+            "$topic-later:example.org",
+            M_ROOM_TOPIC,
+            "",
+            CURRENT,
+            20,
+            &[PL_OLD],
+        );
+        let lower_id = event(
+            "$topic-a:example.org",
+            M_ROOM_TOPIC,
+            "",
+            CURRENT,
+            20,
+            &[PL_OLD],
+        );
+        let higher_id = event(
+            "$topic-z:example.org",
+            M_ROOM_TOPIC,
+            "",
+            CURRENT,
+            20,
+            &[PL_OLD],
+        );
+
+        assert_eq!(view.conflict_winner(&[&later, &earlier]), Some(&later));
+        assert_eq!(
+            view.conflict_winner(&[&lower_id, &higher_id]),
+            Some(&higher_id)
+        );
+        assert_eq!(view.mainline_position(&earlier), 0);
+        assert_eq!(view.mainline_position(&later), 0);
+    }
+
+    #[test]
     fn epoch0_member_auth_is_valid_two_epochs_later() {
         let committed = [StateEntry::new(
             M_ROOM_MEMBER,
