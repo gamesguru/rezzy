@@ -213,10 +213,13 @@ use hash::StructuralHashBuilder;
 
 const STRUCTURAL_HASH_DOMAIN_V1: &[u8] = b"rezzy:hamt:structural-hash:v1\0";
 
-const HAMT_BRANCH_BITS: usize = 5;
-const HAMT_BRANCH_FACTOR: usize = 1 << HAMT_BRANCH_BITS;
+/// Bits consumed by one HAMT routing level.
+pub const HAMT_BRANCH_BITS: usize = 5;
+/// Number of slots in one HAMT node.
+pub const HAMT_BRANCH_FACTOR: usize = 1 << HAMT_BRANCH_BITS;
 const HAMT_BRANCH_MASK: u16 = 0b1_1111;
-const HAMT_MAX_DEPTH: usize =
+/// Maximum routing depth before a terminal collision bucket.
+pub const HAMT_MAX_DEPTH: usize =
     (core::mem::size_of::<StructuralHash>() * 8).div_ceil(HAMT_BRANCH_BITS);
 
 /// A reference to a child node in the HAMT.
