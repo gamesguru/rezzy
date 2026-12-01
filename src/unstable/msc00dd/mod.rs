@@ -16,8 +16,9 @@
 //! tests pin the wire semantics before the room-version code depends on them.
 
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use crate::hamt::{state_group_id_from_lthash, StructuralHash};
+use crate::hamt::StructuralHash;
 use crate::incremental::LtHash;
 use crate::state::hamt_root::StateHamtRoot;
 
@@ -91,12 +92,16 @@ pub enum CommitmentError {
     DigestKeyDoesNotMatchRoot,
     /// An excluded key is present, but points at a different event id.
     ExcludedEntryMismatch,
+    /// The same excluded `(type, state_key)` appeared more than once.
+    DuplicateExcludedKey,
     /// The successor's digest key is not the one the predecessor pinned.
     DigestKeyNotPinned,
 }
 
-/// Looks up the winning event id for a state key in the predecessor root.
-pub type StateLookup<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
+fn state_seed(entry: StateEntry<'_>) -> LtHash {
+    let event_id: &dyn core::fmt::Display = &entry.event_id;
+    LtHash::seed(entry.event_type, entry.state_key, event_id)
+}
 
 /// Subtracts excluded entries from a cached root lattice, checking each entry.
 ///
@@ -106,22 +111,27 @@ pub type StateLookup<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 /// id is a hard error, because blind subtraction corrupts the homomorphic sum.
 ///
 /// # Errors
-/// Returns [`CommitmentError::ExcludedEntryMismatch`] when the key exists but
-/// the event id differs.
+/// Returns [`CommitmentError::DuplicateExcludedKey`] when the same
+/// `(type, state_key)` appears more than once, or
+/// [`CommitmentError::ExcludedEntryMismatch`] when the key exists but the event
+/// id differs.
 pub fn checkpoint_lthash_checked(
     root_lattice: LtHash,
     excluded: &[StateEntry<'_>],
     mut lookup: impl FnMut(&str, &str) -> Option<String>,
 ) -> Result<LtHash, CommitmentError> {
     let mut lattice = root_lattice;
+    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(excluded.len());
     for entry in excluded {
+        let key = (entry.event_type, entry.state_key);
+        if seen.contains(&key) {
+            return Err(CommitmentError::DuplicateExcludedKey);
+        }
+        seen.push(key);
+
         match lookup(entry.event_type, entry.state_key) {
             Some(found) if found == entry.event_id => {
-                lattice.sub_seed(&LtHash::seed(
-                    entry.event_type,
-                    entry.state_key,
-                    &entry.event_id,
-                ));
+                lattice.sub_seed(&state_seed(*entry));
             }
             Some(_) => return Err(CommitmentError::ExcludedEntryMismatch),
             None => {}
@@ -195,11 +205,10 @@ pub fn validate_successor_digest_key(
     }
 
     let matches = match predecessor {
-        None => successor_digest_key == predecessor_room_id,
         Some(previous) if successor_digest_profile == previous.commitment.state_digest_profile => {
             successor_digest_key == previous.commitment.state_digest_key
         }
-        Some(_) => successor_digest_key == predecessor_room_id,
+        None | Some(_) => successor_digest_key == predecessor_room_id,
     };
 
     if matches {
@@ -235,20 +244,12 @@ impl LtHashStream {
 
     /// Adds one state entry.
     pub fn insert(&mut self, entry: StateEntry<'_>) {
-        self.lattice.add_seed(&LtHash::seed(
-            entry.event_type,
-            entry.state_key,
-            &entry.event_id,
-        ));
+        self.lattice.add_seed(&state_seed(entry));
     }
 
     /// Removes one state entry previously inserted.
     pub fn remove(&mut self, entry: StateEntry<'_>) {
-        self.lattice.sub_seed(&LtHash::seed(
-            entry.event_type,
-            entry.state_key,
-            &entry.event_id,
-        ));
+        self.lattice.sub_seed(&state_seed(entry));
     }
 
     /// Collapses the accumulator to its 32-byte wire digest.
@@ -267,6 +268,7 @@ impl LtHashStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hamt::state_group_id_from_lthash;
 
     const CREATE: StateEntry<'static> = StateEntry::new("m.room.create", "", "$create:example.org");
     const TOMBSTONE: StateEntry<'static> =
@@ -347,6 +349,15 @@ mod tests {
         )
         .expect_err("a present key with a different event id must not subtract");
         assert_eq!(error, CommitmentError::ExcludedEntryMismatch);
+    }
+
+    #[test]
+    fn checkpoint_lthash_rejects_duplicate_excluded_keys() {
+        let full = stream(&[CREATE, ALICE]);
+        let error =
+            checkpoint_lthash_checked(full.lattice, &[CREATE, CREATE], lookup(&[CREATE, ALICE]))
+                .expect_err("duplicate keys must not subtract twice");
+        assert_eq!(error, CommitmentError::DuplicateExcludedKey);
     }
 
     #[test]
