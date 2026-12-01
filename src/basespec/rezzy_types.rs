@@ -1818,6 +1818,15 @@ pub trait EventLike: DagNode {
     /// Origin server timestamp in milliseconds since Unix epoch.
     fn origin_server_ts(&self) -> u64;
 
+    /// The room this event was signed for, when the caller populated it.
+    ///
+    /// Lineage-aware resolution uses this to distinguish native successor
+    /// events from inherited predecessor state. The default is `None`; a
+    /// lineage caller MUST treat `None` as an error, never as inherited state.
+    fn room_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Access the event content (parsed or stored).
     fn content(&self) -> &Self::Content;
 
@@ -1952,6 +1961,9 @@ impl<Id: EventId, C: EventContent, K: AsRef<str>> EventLike for LeanEvent<Id, C,
     }
     fn origin_server_ts(&self) -> u64 {
         self.origin_server_ts
+    }
+    fn room_id(&self) -> Option<&str> {
+        self.room_id.as_deref()
     }
     fn content(&self) -> &C {
         &self.content
@@ -2631,6 +2643,9 @@ impl<Id: EventId, C: EventContent, K: AsRef<str>> EventLike for LeanEventRef<'_,
     }
     fn origin_server_ts(&self) -> u64 {
         self.origin_server_ts
+    }
+    fn room_id(&self) -> Option<&str> {
+        self.room_id.map(AsRef::as_ref)
     }
     fn content(&self) -> &C {
         self.content
