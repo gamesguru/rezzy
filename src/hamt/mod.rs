@@ -74,7 +74,7 @@ pub use hash::{
     state_group_id_from_lthash, RootHandle, StateGroupId, StructuralHash, HAMT_CODEC_VERSION,
     HAMT_ROUTING_VERSION,
 };
-pub use reader::{HamtReadError, PersistedHamtReader};
+pub use reader::{HamtReadError, PersistedHamtReader, VerifiedHamtNode};
 
 /// Error from [`HamtNode::visit_entries`].
 #[derive(Debug, PartialEq, Eq)]
@@ -816,7 +816,7 @@ where
     // duplicate run while preserving insertion order. That keeps the dedup
     // work proportional to the number of actual duplicates — almost always
     // zero or one — instead of scanning the whole input for every entry.
-    all.sort_by(|left, right| left.path_hash.cmp(&right.path_hash));
+    all.sort_by_key(|left| left.path_hash);
 
     let mut unique = Vec::with_capacity(all.len());
     let mut iter = all.into_iter().peekable();
@@ -2093,16 +2093,15 @@ where
 /// # Errors
 /// Returns [`HamtMutateError`] if `resolver` fails or the tree is malformed.
 #[allow(clippy::too_many_lines)]
-pub fn persist_mutations_batch<K, V, I, F, E>(
+pub fn persist_mutations_batch<K, V, F, E>(
     prev_root: &NodePtr<K, V>,
     structural_key: &[u8],
-    mutations: I,
+    mutations: impl IntoIterator<Item = (K, Option<V>)>,
     resolver: &mut F,
 ) -> PersistMutationsResult<K, V, E>
 where
     K: HamtKey,
     V: HamtValue,
-    I: IntoIterator<Item = (K, Option<V>)>,
     F: NodeResolver<K, V, E>,
 {
     let mutations = mutations.into_iter().collect::<Vec<_>>();

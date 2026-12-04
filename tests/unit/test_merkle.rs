@@ -1,6 +1,6 @@
 use rezzy::merkle::{
-    self, AuthEventsHash, ContentHash, Field, Header, MerkleError, OtherSignedFieldsHash,
-    PrevEventsHash, Side,
+    self, AuthEventsHash, CausalSetCommitment, ContentHash, EventRootParts, Field, Header,
+    MerkleError, OtherSignedFieldsHash, PrevEventsHash, Side, StatePredecessorsHash,
 };
 use rezzy::{json, JsonNumber as Number, JsonValue as Value};
 use std::fmt::Write;
@@ -22,9 +22,245 @@ fn sample_header() -> Header {
         event_type: "m.room.message".into(),
         state_key: None,
         redacts: None,
-        depth: 42,
         origin_server_ts: 123_456_789,
     }
+}
+
+fn structural_bundle_event_root(bundle: &merkle::StructuralBundle) -> merkle::Hash {
+    merkle::event_root_from_body_root(&merkle::EventRootFromBodyParts {
+        depth: bundle.depth,
+        depth_state: bundle.depth_state,
+        prev_events_hash: PrevEventsHash(
+            merkle::event_id_list_hash("prev_events", &bundle.prev_events).unwrap(),
+        ),
+        state_predecessors_hash: StatePredecessorsHash(
+            merkle::event_id_list_hash("prev_state_events", &bundle.prev_state_events).unwrap(),
+        ),
+        causal_set: bundle.causal_set,
+        body_root: bundle.body_root,
+    })
+}
+
+fn create_bundle(state_dag: bool) -> merkle::StructuralBundle {
+    let header_fields = vec![
+        Field::new("room_id", json!("!r:example.org")),
+        Field::new("sender_localpart", json!("alice")),
+        Field::new("sender_domain", json!("example.org")),
+        Field::new("type", json!("m.room.create")),
+        Field::new("state_key", json!("")),
+        Field::new("redacts", Value::Null),
+        Field::new("origin_server_ts", json!(1)),
+    ];
+    let header = merkle::header_root(&Header {
+        room_id: "!r:example.org".into(),
+        sender_localpart: "alice".into(),
+        sender_domain: "example.org".into(),
+        event_type: "m.room.create".into(),
+        state_key: Some(String::new()),
+        redacts: None,
+        origin_server_ts: 1,
+    })
+    .unwrap();
+    let (event_type, _) = merkle::leaf_path(&header_fields, "type").unwrap();
+    let (state_key, _) = merkle::leaf_path(&header_fields, "state_key").unwrap();
+    let auth_events_hash = merkle::component_hash("auth_events", &json!([])).unwrap();
+    let content_hash = merkle::content_hash(
+        merkle::redacted_content_hash(&json!({})).unwrap(),
+        merkle::redactable_content_hash(&json!({})).unwrap(),
+    )
+    .0;
+    let other_signed_fields_hash =
+        merkle::component_hash("other_signed_fields", &json!({})).unwrap();
+    let body_root = merkle::body_root(
+        auth_events_hash,
+        header.0,
+        content_hash,
+        other_signed_fields_hash,
+    );
+    merkle::StructuralBundle {
+        depth: 1,
+        depth_state: u64::from(state_dag),
+        prev_events: Vec::new(),
+        prev_state_events: Vec::new(),
+        causal_set: CausalSetCommitment {
+            root: merkle::causal::CausalSet::empty().root(),
+            count: 0,
+        },
+        body_root,
+        create_header_proof: Some(merkle::CreateHeaderProof {
+            event_type,
+            state_key,
+            auth_events_hash,
+            event_header_root: header.0,
+            content_hash,
+            other_signed_fields_hash,
+        }),
+    }
+}
+
+fn non_create_bundle(state_dag: bool) -> merkle::StructuralBundle {
+    merkle::StructuralBundle {
+        depth: 2,
+        depth_state: if state_dag { 2 } else { 0 },
+        prev_events: vec![[0x22; 32]],
+        prev_state_events: if state_dag {
+            vec![[0x33; 32]]
+        } else {
+            Vec::new()
+        },
+        causal_set: CausalSetCommitment {
+            root: [0x55; 32],
+            count: 2,
+        },
+        body_root: [0xAA; 32],
+        create_header_proof: None,
+    }
+}
+
+#[test]
+fn structural_bundle_rebuilds_event_root_and_requires_create_proof_at_base() {
+    let bundle = create_bundle(true);
+    let event_root = structural_bundle_event_root(&bundle);
+    assert!(merkle::verify_structural_bundle(&bundle, event_root, true).unwrap());
+
+    let plain = create_bundle(false);
+    let plain_root = structural_bundle_event_root(&plain);
+    assert!(merkle::verify_structural_bundle(&plain, plain_root, false).unwrap());
+
+    let without_create_proof = merkle::StructuralBundle {
+        create_header_proof: None,
+        ..bundle.clone()
+    };
+    assert!(!merkle::verify_structural_bundle(&without_create_proof, event_root, true).unwrap());
+
+    let mut wrong_create_proof = merkle::StructuralBundle { ..bundle.clone() };
+    let proof = wrong_create_proof.create_header_proof.as_mut().unwrap();
+    proof.event_type.clear();
+    proof.state_key.clear();
+    assert!(!merkle::verify_structural_bundle(&wrong_create_proof, event_root, true).unwrap());
+
+    let mut short_path = merkle::StructuralBundle { ..bundle.clone() };
+    short_path
+        .create_header_proof
+        .as_mut()
+        .unwrap()
+        .event_type
+        .pop();
+    let short_root = structural_bundle_event_root(&short_path);
+    assert!(!merkle::verify_structural_bundle(&short_path, short_root, true).unwrap());
+
+    let mut mismatched_body = merkle::StructuralBundle { ..bundle.clone() };
+    mismatched_body.body_root = [0x01; 32];
+    let mismatched_root = structural_bundle_event_root(&mismatched_body);
+    assert!(!merkle::verify_structural_bundle(&mismatched_body, mismatched_root, true).unwrap());
+
+    let mut nonempty_causal = merkle::StructuralBundle { ..bundle.clone() };
+    nonempty_causal.causal_set = CausalSetCommitment {
+        root: [0x11; 32],
+        count: 1,
+    };
+    let causal_root = structural_bundle_event_root(&nonempty_causal);
+    assert!(!merkle::verify_structural_bundle(&nonempty_causal, causal_root, true).unwrap());
+
+    let mut long_path = merkle::StructuralBundle { ..bundle.clone() };
+    long_path
+        .create_header_proof
+        .as_mut()
+        .unwrap()
+        .state_key
+        .push(merkle::ProofStep {
+            side: Side::Left,
+            hash: [0x00; 32],
+        });
+    let long_root = structural_bundle_event_root(&long_path);
+    assert!(!merkle::verify_structural_bundle(&long_path, long_root, true).unwrap());
+
+    let mut flipped_side = merkle::StructuralBundle { ..bundle.clone() };
+    flipped_side.create_header_proof.as_mut().unwrap().state_key[1].side = Side::Left;
+    let flipped_root = structural_bundle_event_root(&flipped_side);
+    assert!(!merkle::verify_structural_bundle(&flipped_side, flipped_root, true).unwrap());
+}
+
+#[test]
+fn structural_bundle_enforces_non_create_state_rules() {
+    let state = non_create_bundle(true);
+    let state_root = structural_bundle_event_root(&state);
+    assert!(merkle::verify_structural_bundle(&state, state_root, true).unwrap());
+
+    let mut missing_state = state.clone();
+    missing_state.prev_state_events.clear();
+    let id = structural_bundle_event_root(&missing_state);
+    assert!(!merkle::verify_structural_bundle(&missing_state, id, true).unwrap());
+
+    let mut zero_depth = state.clone();
+    zero_depth.depth_state = 0;
+    let id = structural_bundle_event_root(&zero_depth);
+    assert!(!merkle::verify_structural_bundle(&zero_depth, id, true).unwrap());
+
+    let mut one_depth = state.clone();
+    one_depth.depth_state = 1;
+    let id = structural_bundle_event_root(&one_depth);
+    assert!(!merkle::verify_structural_bundle(&one_depth, id, true).unwrap());
+
+    let mut parent_depth = state.clone();
+    parent_depth.depth = 1;
+    let id = structural_bundle_event_root(&parent_depth);
+    assert!(!merkle::verify_structural_bundle(&parent_depth, id, true).unwrap());
+
+    let with_base_proof = merkle::StructuralBundle {
+        create_header_proof: Some(merkle::CreateHeaderProof {
+            event_type: Vec::new(),
+            state_key: Vec::new(),
+            auth_events_hash: [0x00; 32],
+            event_header_root: [0x00; 32],
+            content_hash: [0x00; 32],
+            other_signed_fields_hash: [0x00; 32],
+        }),
+        ..state.clone()
+    };
+    assert!(!merkle::verify_structural_bundle(&with_base_proof, state_root, true).unwrap());
+
+    let mut shallow_for_causal = state.clone();
+    shallow_for_causal.depth = 5;
+    let id = structural_bundle_event_root(&shallow_for_causal);
+    assert!(!merkle::verify_structural_bundle(&shallow_for_causal, id, true).unwrap());
+
+    let mut shallow_state = state.clone();
+    shallow_state.depth_state = 5;
+    let id = structural_bundle_event_root(&shallow_state);
+    assert!(!merkle::verify_structural_bundle(&shallow_state, id, true).unwrap());
+
+    let plain = non_create_bundle(false);
+    let plain_root = structural_bundle_event_root(&plain);
+    assert!(merkle::verify_structural_bundle(&plain, plain_root, false).unwrap());
+    assert!(!merkle::verify_structural_bundle(&plain, plain_root, true).unwrap());
+
+    let mut base_depth = plain.clone();
+    base_depth.depth = 1;
+    base_depth.causal_set.count = 0;
+    let id = structural_bundle_event_root(&base_depth);
+    assert!(!merkle::verify_structural_bundle(&base_depth, id, false).unwrap());
+
+    let mut present_depth = plain.clone();
+    present_depth.depth_state = 1;
+    let id = structural_bundle_event_root(&present_depth);
+    assert!(!merkle::verify_structural_bundle(&present_depth, id, false).unwrap());
+
+    let mut present_state = plain;
+    present_state.prev_state_events = vec![[0x33; 32]];
+    let id = structural_bundle_event_root(&present_state);
+    assert!(!merkle::verify_structural_bundle(&present_state, id, false).unwrap());
+}
+
+#[test]
+fn state_predecessor_hash_is_empty_without_state_dags() {
+    let parent = [0xA5; 32];
+    let absent_state_dag = merkle::event_id_list_hash("prev_state_events", &[]).unwrap();
+    let explicit_empty = merkle::component_hash("prev_state_events", &json!([])).unwrap();
+    let old_fallback = merkle::event_id_list_hash("prev_state_events", &[parent]).unwrap();
+
+    assert_eq!(absent_state_dag, explicit_empty);
+    assert_ne!(absent_state_dag, old_fallback);
 }
 
 fn hex(hash: merkle::Hash) -> String {
@@ -155,7 +391,7 @@ fn root_stable_vector() {
 
     assert_eq!(
         hex(root),
-        "36547e87f8a84f9178583715802a8f6d7bb1b930f8578148ef47a65de297dd7e"
+        "ca407cdc3bb8479c6e4c852acb67f10806ef95d90c9993ba48fb1d02dbbdb6d7"
     );
 }
 
@@ -165,7 +401,7 @@ fn header_root_uses_null_for_missing_optional_fields() {
 
     assert_eq!(
         hex(root.0),
-        "4758fe3d99fa12997c28b5074f2a4e5dad211ff5e7eb2018559ff81f7904bbde"
+        "dafc4733f15e7ca6c6e99b8dcce355a0579d52753a68ee573547a8e359a42860"
     );
 }
 
@@ -179,21 +415,30 @@ fn event_root_and_id_stable_vector() {
     let other =
         merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
 
-    let root = merkle::event_root(
-        PrevEventsHash(prev),
-        AuthEventsHash(auth),
-        header,
-        ContentHash(content),
-        OtherSignedFieldsHash(other),
-    );
+    let state_preds =
+        merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
+    let root = merkle::event_root(&EventRootParts {
+        depth: 42,
+        depth_state: 7,
+        prev_events_hash: PrevEventsHash(prev),
+        auth_events_hash: AuthEventsHash(auth),
+        state_predecessors_hash: StatePredecessorsHash(state_preds),
+        causal_set: CausalSetCommitment {
+            root: [0x11; 32],
+            count: 3,
+        },
+        event_header_root: header,
+        content_hash: ContentHash(content),
+        other_signed_fields_hash: OtherSignedFieldsHash(other),
+    });
 
     assert_eq!(
         hex(root),
-        "4864138b8e8b9d48cf2151433a6463aac7b88d68ce10a2adbffdcfabcb8d9b06"
+        "bc54c8829b0d124e3435c1bb441d827eb758c9dc0db655d1ea3ed0c07f93868d"
     );
     assert_eq!(
         merkle::event_id(root),
-        "$SGQTi46LnUjPIVFDOmRjqse4jWjOEKKtv_3Pq8uNmwY"
+        "$vFTIgpsNEk40NcG7RB2CfrdYydwNtlXR6j7QwH-Tho0"
     );
 }
 
@@ -419,11 +664,9 @@ fn leaf_path_single_field_and_empty() {
 }
 
 #[test]
-fn compressed_causal_proofs_round_trip() {
-    use merkle::causal::{
-        compress_causal_path, decompress_causal_path, verify_causal_inclusion_compressed,
-        verify_causal_non_inclusion_compressed, CausalSet,
-    };
+fn causal_proofs_round_trip() {
+    use super::test_causal::{assert_inclusion_claim, assert_non_inclusion_claim};
+    use merkle::causal::CausalSet;
 
     let mut set = CausalSet::default();
     let keys: Vec<merkle::Hash> = (0_u8..5)
@@ -438,39 +681,15 @@ fn compressed_causal_proofs_round_trip() {
     let root = set.root();
     let count = set.count();
 
-    // Inclusion: every member's proof survives compress -> decompress ->
-    // verify, and decompression alone reproduces the original path exactly.
     for k in &keys {
-        let (path, proved_root, proved_count) = set.inclusion_proof(k).unwrap();
-        assert_eq!(proved_root, root);
-        assert_eq!(proved_count, count);
-        assert!(merkle::causal::verify_causal_inclusion(
-            k, &path, root, count
-        ));
-
-        let compressed = compress_causal_path(merkle::causal::CAUSAL_DEPTH, &path);
-        let decompressed =
-            decompress_causal_path(merkle::causal::CAUSAL_DEPTH, &compressed).unwrap();
-        assert_eq!(decompressed, path);
-        assert!(verify_causal_inclusion_compressed(k, &compressed, root, count).unwrap());
+        let proof = set.prove(k);
+        assert_inclusion_claim(&proof, k, root, count);
     }
 
-    // Non-inclusion: a key never inserted.
     let mut absent = [0xFF_u8; 32];
     absent[0] = 0xAA;
-    let (path, depth, proved_root, proved_count) = set.non_inclusion_proof(&absent).unwrap();
-    assert_eq!(proved_root, root);
-    assert_eq!(proved_count, count);
-    assert!(merkle::causal::verify_causal_non_inclusion(
-        &absent, depth, &path, root, count
-    ));
-
-    let compressed = compress_causal_path(depth, &path);
-    let decompressed = decompress_causal_path(depth, &compressed).unwrap();
-    assert_eq!(decompressed, path);
-    assert!(
-        verify_causal_non_inclusion_compressed(&absent, depth, &compressed, root, count).unwrap()
-    );
+    let proof = set.prove(&absent);
+    assert_non_inclusion_claim(&proof, &absent, root, count);
 }
 
 #[test]
@@ -499,5 +718,147 @@ fn canonical_json_rejects_wide_integers_and_negative_zero() {
     assert_eq!(
         merkle::canonical_json(&value),
         Err(merkle::MerkleError::UnsupportedNumber)
+    );
+}
+
+/// MSC4511C "End-to-end redacted event vector". Builds an `m.room.member`
+/// invite in a State-DAG room, splits its content by the room's redaction
+/// rules, then rebuilds the event root from the *redacted* event plus the
+/// retained `redactable_content_hash`: the event ID must not change. Also
+/// checks the `sender_domain` leaf path and the `causal_set` inclusion proof
+/// the MSC vector lists. Inputs mirror the MSC vector block exactly.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn msc_redacted_event_vector() {
+    use rezzy::merkle::causal::CausalSet;
+
+    let header_fields = vec![
+        Field::new("room_id", json!("!room:example.org")),
+        Field::new("sender_localpart", json!("alice")),
+        Field::new("sender_domain", json!("example.org")),
+        Field::new("type", json!("m.room.member")),
+        Field::new("state_key", json!("@bob:example.org")),
+        Field::new("redacts", Value::Null),
+        Field::new("origin_server_ts", json!(1000)),
+    ];
+    let header = merkle::header_root(&Header {
+        room_id: "!room:example.org".into(),
+        sender_localpart: "alice".into(),
+        sender_domain: "example.org".into(),
+        event_type: "m.room.member".into(),
+        state_key: Some("@bob:example.org".into()),
+        redacts: None,
+        origin_server_ts: 1000,
+    })
+    .unwrap();
+    let prev = merkle::component_hash("prev_events", &json!(["$a:example.org"])).unwrap();
+    let auth = merkle::component_hash("auth_events", &json!(["$auth:example.org"])).unwrap();
+    let state_preds =
+        merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
+    assert_eq!(
+        hex(header.0),
+        "d6e52471bf6705a0785391e657d06360098f5e48f0bdcef73c81b83fd3e99233"
+    );
+    assert_eq!(
+        hex(state_preds),
+        "98dc6acbc93218161b5d4d111702e311b66b85dff2043dbd6f947d5d80b5d97c"
+    );
+
+    // Stand-in 32-byte keys for the `prev_events` predecessor A and the
+    // `prev_state_events` predecessor S. They are not real event_root-derived
+    // IDs. Both edge kinds belong to C(E), so this source event has C(E)={A,S}.
+    let key_a = merkle::component_hash("causal_vector_key", &json!("$a:example.org")).unwrap();
+    let key_s = merkle::component_hash("causal_vector_key", &json!("$s:example.org")).unwrap();
+    let causal = CausalSet::empty().insert(key_a).insert(key_s);
+    let causal_root_b64 = merkle::event_id(causal.root())[1..].to_owned();
+    assert_eq!(
+        causal_root_b64,
+        "FmZ05HKxw5WAvOkRU6eSS3JoMpuUJTDTwnLRm-BLLX8"
+    );
+    let other =
+        merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
+    assert_eq!(
+        hex(other),
+        "a35596c4f2334d9012fff3efae25fec2ed11480244325f882ec667fb4d04dff9"
+    );
+    let root = |redacted: merkle::Hash, redactable: merkle::Hash| {
+        merkle::event_root(&EventRootParts {
+            depth: 7,
+            depth_state: 2,
+            prev_events_hash: PrevEventsHash(prev),
+            auth_events_hash: AuthEventsHash(auth),
+            state_predecessors_hash: StatePredecessorsHash(state_preds),
+            causal_set: CausalSetCommitment {
+                root: causal.root(),
+                count: causal.count(),
+            },
+            event_header_root: header,
+            content_hash: merkle::content_hash(redacted, redactable),
+            other_signed_fields_hash: OtherSignedFieldsHash(other),
+        })
+    };
+
+    // Before redaction: split the full content by the room's redaction rules.
+    let full = json!({
+        "membership": "invite",
+        "third_party_invite": {
+            "display_name": "Bob",
+            "signed": {"mxid": "@bob:example.org", "token": "abc"}
+        }
+    });
+    let (redacted_hash, redactable_hash) =
+        merkle::split_content_hashes(&full, "m.room.member", "12").unwrap();
+    assert_eq!(
+        hex(redacted_hash),
+        "e5c45ea413cedfc8dde49a1933b1f85035d67882f2f4c9f512d1b4185f5dcc3f"
+    );
+    assert_eq!(
+        hex(redactable_hash),
+        "7560317e5b9d5e1e871750fef2fbf082726f3ff9fffdf94e2f597cc55d014fab"
+    );
+    assert_eq!(
+        hex(merkle::content_hash(redacted_hash, redactable_hash).0),
+        "2c6011803c36ea9d86e83a57e869def7d35aa3ab3992ea495aa8e7d6fe1ac6bc"
+    );
+    let before = root(redacted_hash, redactable_hash);
+
+    // After redaction: the server holds only the redacted content plus the
+    // retained redactable hash. Re-split the redacted content: its redacted
+    // part must be unchanged, and nothing redactable remains.
+    let redacted_event = json!({
+        "membership": "invite",
+        "third_party_invite": {"signed": {"mxid": "@bob:example.org", "token": "abc"}}
+    });
+    let (redacted_again, redactable_again) =
+        merkle::split_content_hashes(&redacted_event, "m.room.member", "12").unwrap();
+    assert_eq!(redacted_again, redacted_hash);
+    assert_eq!(
+        redactable_again,
+        merkle::redactable_content_hash(&json!({})).unwrap()
+    );
+    let after = root(redacted_again, redactable_hash);
+
+    assert_eq!(before, after);
+    assert_eq!(
+        hex(before),
+        "fd635187062d70024d6dd661207f88ab22a065f4229b7d8e1864c39d4a5ff185"
+    );
+    assert_eq!(
+        merkle::event_id(before),
+        "$_WNRhwYtcAJNbdZhIH-IqyKgZfQim32OGGTDnUpf8YU"
+    );
+
+    // sender_domain leaf path proves against the header root.
+    let (path, proved_root) = merkle::leaf_path(&header_fields, "sender_domain").unwrap();
+    assert_eq!(proved_root, header.0);
+    let leaf = merkle::component_hash("sender_domain", &json!("example.org")).unwrap();
+    assert!(merkle::verify_leaf_path(leaf, &path, header.0));
+
+    // Causal inclusion of the predecessor.
+    let proof = causal.prove(&key_a);
+    assert_eq!(causal.count(), 2);
+    assert!(
+        merkle::causal::verify_causal_inclusion(&key_a, &proof, causal.root(), causal.count())
+            .unwrap()
     );
 }

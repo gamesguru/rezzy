@@ -88,7 +88,6 @@ pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;
 pub mod state;
-#[cfg(feature = "unstable-msc00dd")]
 pub mod unstable;
 pub mod warnings;
 

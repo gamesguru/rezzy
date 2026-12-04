@@ -60,6 +60,21 @@ name = "compare-ruma"
 path = "compare_ruma.rs"
 harness = false
 
+[[bench]]
+name = "patricia_union_all"
+path = "patricia_union_all.rs"
+harness = false
+
+[[bench]]
+name = "merkle_hash"
+path = "merkle_hash.rs"
+harness = false
+
+[[bench]]
+name = "patricia_ops"
+path = "patricia_ops.rs"
+harness = false
+
 [[test]]
 name = "aesctr_crosscheck"
 path = "aesctr_crosscheck.rs"

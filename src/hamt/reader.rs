@@ -13,12 +13,13 @@
 //!
 //! See [`crate::hamt`] for the deferred lazy-resolver and typed-root notes.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt;
+use core::ops::Deref;
 
 use super::codec::PersistedInternalNode;
 use super::{map_index, HamtCodec, HamtNode, NodeRef, StructuralHash, HAMT_MAX_DEPTH};
@@ -91,6 +92,131 @@ where
 /// builder.
 fn default_route<K: HamtCodec>(key: &K, structural_key: &[u8]) -> StructuralHash {
     super::key_path_hash(structural_key, key)
+}
+
+struct PendingQuery<'a, K> {
+    output: usize,
+    key: &'a K,
+    path_hash: StructuralHash,
+    node_hash: StructuralHash,
+}
+
+/// An immutable HAMT node that was decoded and verified against its
+/// structural hash. The private field prevents callers from wrapping an
+/// arbitrary public `HamtNode` and presenting it as verified cache data.
+#[derive(Clone)]
+pub struct VerifiedHamtNode<K, V> {
+    node: Arc<HamtNode<K, V>>,
+}
+
+impl<K, V> VerifiedHamtNode<K, V> {
+    /// Decodes a persisted node and verifies its structural hash.
+    ///
+    /// # Errors
+    /// Returns the codec or structural-hash validation error.
+    pub fn decode_v1_verified(
+        bytes: &[u8],
+        structural_key: &[u8],
+        expected_hash: StructuralHash,
+    ) -> Result<Self, &'static str>
+    where
+        K: HamtCodec,
+        V: HamtCodec,
+    {
+        let node = PersistedInternalNode::<K, V>::decode_v1_verified(
+            bytes,
+            structural_key,
+            expected_hash,
+        )?;
+        Ok(Self {
+            node: Arc::new(node),
+        })
+    }
+
+    /// Returns the node's verified structural hash.
+    #[must_use]
+    pub fn structural_hash(&self) -> StructuralHash {
+        self.node.structural_hash
+    }
+
+    /// Clones the immutable node pointer for storage in a caller-owned cache.
+    #[must_use]
+    pub fn arc_clone(&self) -> Arc<HamtNode<K, V>> {
+        Arc::clone(&self.node)
+    }
+}
+
+impl<K, V> Deref for VerifiedHamtNode<K, V> {
+    type Target = HamtNode<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+type BatchedStep<'a, K, V> = Result<(usize, Option<V>, Option<PendingQuery<'a, K>>), &'static str>;
+
+fn step_batched_query<'a, K, V>(
+    node: &HamtNode<K, V>,
+    query: &PendingQuery<'a, K>,
+    depth: usize,
+    structural_key: &[u8],
+    route: fn(&K, &[u8]) -> StructuralHash,
+) -> BatchedStep<'a, K, V>
+where
+    K: HamtCodec + Eq,
+    V: HamtCodec + Clone,
+{
+    if let Some(reason) = node.shape_error() {
+        return Err(reason);
+    }
+    if depth > HAMT_MAX_DEPTH {
+        return Err("HAMT exceeds maximum depth");
+    }
+
+    if node.is_collision() {
+        if depth != HAMT_MAX_DEPTH {
+            return Err("misplaced collision bucket");
+        }
+        let actual = super::collision_route_hash(&node.leaves, |key| route(key, structural_key))?;
+        if actual != query.path_hash {
+            return Err("collision bucket routes to a different path hash");
+        }
+        let value = node
+            .leaves
+            .iter()
+            .find(|(key, _)| key == query.key)
+            .map(|(_, value)| value.clone());
+        return Ok((query.output, value, None));
+    }
+    if depth == HAMT_MAX_DEPTH {
+        return Err("terminal node is not a collision bucket");
+    }
+
+    let slot = super::bucket_index(&query.path_hash, depth);
+    let bit = 1_u32 << slot;
+    if node.datamap & bit != 0 {
+        let index = map_index(node.datamap, slot);
+        let (leaf_key, leaf_value) = &node.leaves[index];
+        let leaf_hash = route(leaf_key, structural_key);
+        super::validate_leaf_route_prefix(&leaf_hash, &query.path_hash, depth)?;
+        let value = (leaf_key == query.key).then(|| leaf_value.clone());
+        return Ok((query.output, value, None));
+    }
+    if node.nodemap & bit != 0 {
+        let index = map_index(node.nodemap, slot);
+        return Ok((
+            query.output,
+            None,
+            Some(PendingQuery {
+                output: query.output,
+                key: query.key,
+                path_hash: query.path_hash,
+                node_hash: node.children[index].structural_hash(),
+            }),
+        ));
+    }
+    Ok((query.output, None, None))
 }
 
 impl<'k, K, V, E, L> PersistedHamtReader<'k, K, V, E, L>
@@ -243,6 +369,147 @@ where
         Ok(values)
     }
 
+    /// Look up each key under `root`, fetching uncached nodes in batches by
+    /// trie depth. The loader must return one result per requested hash, in
+    /// the same order as `hashes`.
+    ///
+    /// This is useful when the backing store can coalesce sibling-node reads.
+    /// The existing [`Self::get_many`] remains the simpler sequential path.
+    ///
+    /// # Errors
+    /// Returns [`HamtReadError`] when a touched node is missing, unreadable,
+    /// malformed, or fails structural-hash or trie-path verification. A batch
+    /// loader that returns the wrong number of results is reported as a decode
+    /// error.
+    pub fn get_many_batched<B>(
+        &mut self,
+        root: StructuralHash,
+        keys: &[K],
+        load_many: B,
+    ) -> Result<Vec<Option<V>>, HamtReadError<E>>
+    where
+        K: Eq,
+        V: Clone,
+        B: FnMut(&[StructuralHash]) -> Result<Vec<Option<Vec<u8>>>, E>,
+    {
+        self.get_many_cached(root, keys, |_| None, load_many, |_, _| {})
+    }
+
+    /// Look up keys while consulting and populating a caller-owned cache of
+    /// verified immutable nodes. Cache misses are loaded in depth frontiers.
+    /// A cached node is still checked against the requested hash before use,
+    /// and all trie shape and route checks are identical to
+    /// [`Self::get_many_batched`].
+    ///
+    /// `cache_get` must return only nodes created by
+    /// [`VerifiedHamtNode::decode_v1_verified`] or another trusted `rezzy`
+    /// verification path. `cache_put` receives nodes only after verified
+    /// decoding. The wrapper's private field prevents callers from forging a
+    /// verified handle from an arbitrary public `HamtNode`.
+    ///
+    /// # Errors
+    /// Returns [`HamtReadError`] when a touched node is missing, unreadable,
+    /// malformed, or fails structural-hash or trie-path verification. A batch
+    /// loader that returns the wrong number of results is reported as a decode
+    /// error.
+    pub fn get_many_cached<G, B, P>(
+        &mut self,
+        root: StructuralHash,
+        keys: &[K],
+        mut cache_get: G,
+        mut load_many: B,
+        mut cache_put: P,
+    ) -> Result<Vec<Option<V>>, HamtReadError<E>>
+    where
+        K: Eq,
+        V: Clone,
+        G: FnMut(&StructuralHash) -> Option<VerifiedHamtNode<K, V>>,
+        B: FnMut(&[StructuralHash]) -> Result<Vec<Option<Vec<u8>>>, E>,
+        P: FnMut(StructuralHash, VerifiedHamtNode<K, V>),
+    {
+        let mut values = core::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<Option<V>>>();
+        if keys.is_empty() {
+            return Ok(values);
+        }
+
+        let route = self.route;
+        let structural_key = self.structural_key;
+        let mut active = keys
+            .iter()
+            .enumerate()
+            .map(|(output, key)| PendingQuery {
+                output,
+                key,
+                path_hash: route(key, structural_key),
+                node_hash: root,
+            })
+            .collect::<Vec<_>>();
+        let mut missing = Vec::new();
+        let mut missing_seen = BTreeSet::new();
+
+        for depth in 0..=HAMT_MAX_DEPTH {
+            if active.is_empty() {
+                break;
+            }
+
+            missing.clear();
+            missing_seen.clear();
+            for query in &active {
+                if self.cache.contains_key(&query.node_hash) {
+                    continue;
+                }
+                if let Some(node) = cache_get(&query.node_hash) {
+                    if node.structural_hash() != query.node_hash {
+                        return Err(HamtReadError::Decode(
+                            "verified node cache returned a node under the wrong hash",
+                        ));
+                    }
+                    self.cache.insert(query.node_hash, node.arc_clone());
+                } else if missing_seen.insert(query.node_hash) {
+                    missing.push(query.node_hash);
+                }
+            }
+
+            if !missing.is_empty() {
+                let loaded = load_many(&missing).map_err(HamtReadError::Load)?;
+                if loaded.len() != missing.len() {
+                    return Err(HamtReadError::Decode(
+                        "batch loader returned the wrong number of nodes",
+                    ));
+                }
+                for (hash, bytes) in missing.iter().zip(loaded) {
+                    let bytes = bytes.ok_or(HamtReadError::Missing(*hash))?;
+                    let node =
+                        VerifiedHamtNode::<K, V>::decode_v1_verified(&bytes, structural_key, *hash)
+                            .map_err(HamtReadError::Decode)?;
+                    self.cache.insert(*hash, node.arc_clone());
+                    cache_put(*hash, node);
+                }
+            }
+
+            let mut next = Vec::with_capacity(active.len());
+            for query in active {
+                let Some(node) = self.cache.get(&query.node_hash) else {
+                    return Err(HamtReadError::Decode(
+                        "batch loader omitted a requested node",
+                    ));
+                };
+                let (output, value, child) =
+                    step_batched_query(node, &query, depth, structural_key, route)
+                        .map_err(HamtReadError::Decode)?;
+                values[output] = value;
+                if let Some(child) = child {
+                    next.push(child);
+                }
+            }
+            active = next;
+        }
+
+        Ok(values)
+    }
+
     /// Visit every key/value pair under `root` in trie order.
     ///
     /// Every ordinary leaf is checked against the slots that led to it, so a
@@ -366,6 +633,8 @@ mod tests {
     use super::*;
     use crate::hamt::{build_hamt_root_handle, NodeRef};
     use crate::incremental::LtHash;
+    use alloc::boxed::Box;
+    use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec;
 
@@ -385,20 +654,29 @@ mod tests {
         (records, handle.structural_hash)
     }
 
+    type TestLoader<'a> = Box<dyn FnMut(&StructuralHash) -> Result<Option<Vec<u8>>, ()> + 'a>;
+    type TestReader<'a> = PersistedHamtReader<'a, String, String, (), TestLoader<'a>>;
+
     /// Build a reader over `records` with the given structural key, so tests
     /// do not repeat the same loader closure.
-    #[allow(clippy::type_complexity)]
     fn reader_for<'a>(
         records: &'a BTreeMap<StructuralHash, Vec<u8>>,
         structural_key: &'a [u8],
-    ) -> PersistedHamtReader<
-        'a,
-        String,
-        String,
-        (),
-        impl FnMut(&StructuralHash) -> Result<Option<Vec<u8>>, ()> + 'a,
-    > {
-        PersistedHamtReader::new(structural_key, move |hash| Ok(records.get(hash).cloned()))
+    ) -> TestReader<'a> {
+        PersistedHamtReader::new(
+            structural_key,
+            Box::new(move |hash| Ok(records.get(hash).cloned())),
+        )
+    }
+
+    fn fetch_batch(
+        records: &BTreeMap<StructuralHash, Vec<u8>>,
+        hashes: &[StructuralHash],
+    ) -> Vec<Option<Vec<u8>>> {
+        hashes
+            .iter()
+            .map(|hash| records.get(hash).cloned())
+            .collect()
     }
 
     fn collect<K: HamtCodec + Clone, V: HamtCodec + Clone>(
@@ -415,6 +693,280 @@ mod tests {
         }
         let persisted: PersistedInternalNode<K, V> = node.as_ref().into();
         records.insert(node.structural_hash, persisted.encode_v1());
+    }
+
+    fn height<K: HamtCodec, V: HamtCodec>(
+        hash: StructuralHash,
+        records: &BTreeMap<StructuralHash, Vec<u8>>,
+    ) -> usize {
+        let node = PersistedInternalNode::<K, V>::decode_v1_verified(
+            records.get(&hash).expect("fixture node exists"),
+            KEY,
+            hash,
+        )
+        .expect("fixture node verifies");
+        if node.children.is_empty() {
+            return 1;
+        }
+        1_usize.saturating_add(
+            node.children
+                .iter()
+                .map(|child| height::<K, V>(child.structural_hash(), records))
+                .max()
+                .expect("children are non-empty"),
+        )
+    }
+
+    #[test]
+    fn get_many_batched_matches_sequential_and_batches_by_depth() {
+        let (records, root) = multi_level_fixture();
+
+        let keys = (0..64_u64)
+            .map(|index| format!("key-{index}"))
+            .chain(["absent-a".to_string(), "absent-b".to_string()])
+            .collect::<Vec<_>>();
+        let mut sequential = reader_for(&records, KEY);
+        let expected = sequential
+            .get_many(root, &keys)
+            .expect("sequential lookups");
+
+        let mut batch_calls = 0;
+        let mut batched = reader_for(&records, KEY);
+        let actual = batched
+            .get_many_batched(root, &keys, |hashes| {
+                batch_calls += 1;
+                Ok(fetch_batch(&records, hashes))
+            })
+            .expect("batched lookups");
+
+        assert_eq!(actual, expected);
+        assert!(batch_calls <= height::<String, String>(root, &records));
+        assert!(batch_calls < keys.len());
+    }
+
+    #[test]
+    fn get_many_batched_reads_collision_keys() {
+        let (records, root) = zero_routed_fixture(vec![(1, 10), (2, 20), (3, 30)]);
+        let route = |_: &u64, _: &[u8]| [0_u8; 32];
+        let keys = [1_u64, 3, 9];
+
+        let mut sequential: PersistedHamtReader<'_, u64, u64, (), _> =
+            PersistedHamtReader::new_with_route(KEY, |hash| Ok(records.get(hash).cloned()), route);
+        let expected = keys
+            .iter()
+            .map(|key| sequential.get_by_path_hash(root, key, &[0; 32]))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("sequential collision lookups");
+
+        let mut batch_calls = 0;
+        let mut batched: PersistedHamtReader<'_, u64, u64, (), _> =
+            PersistedHamtReader::new_with_route(KEY, |hash| Ok(records.get(hash).cloned()), route);
+        let actual = batched
+            .get_many_batched(root, &keys, |hashes| {
+                batch_calls += 1;
+                Ok(fetch_batch(&records, hashes))
+            })
+            .expect("batched collision lookups");
+
+        assert_eq!(actual, expected);
+        assert_eq!(batch_calls, height::<u64, u64>(root, &records));
+    }
+
+    #[test]
+    fn get_many_batched_rejects_misaligned_loader_results() {
+        let (records, root) = fixture();
+        let mut reader = reader_for(&records, KEY);
+        let error = reader
+            .get_many_batched(root, &["alpha".to_string()], |_| Ok(Vec::new()))
+            .expect_err("loader result count must match request count");
+        assert!(matches!(
+            error,
+            HamtReadError::Decode("batch loader returned the wrong number of nodes")
+        ));
+    }
+
+    fn verified_cache(
+        records: &BTreeMap<StructuralHash, Vec<u8>>,
+    ) -> BTreeMap<StructuralHash, VerifiedHamtNode<String, String>> {
+        records
+            .iter()
+            .map(|(hash, bytes)| {
+                (
+                    *hash,
+                    VerifiedHamtNode::decode_v1_verified(bytes, KEY, *hash)
+                        .expect("fixture node verifies"),
+                )
+            })
+            .collect()
+    }
+
+    fn multi_level_fixture() -> (BTreeMap<StructuralHash, Vec<u8>>, StructuralHash) {
+        let entries = (0..128_u64)
+            .map(|index| (format!("key-{index}"), format!("value-{index}")))
+            .collect::<Vec<_>>();
+        let (handle, root_node) = build_hamt_root_handle(KEY, &LtHash::default(), entries);
+        let mut records = BTreeMap::new();
+        collect(&root_node, &mut records);
+        (records, handle.structural_hash)
+    }
+
+    #[test]
+    fn get_many_cached_skips_the_loader_on_cache_hits() {
+        let (records, root) = fixture();
+        let cache = verified_cache(&records);
+        let keys = [
+            "alpha".to_string(),
+            "beta".to_string(),
+            "absent".to_string(),
+        ];
+
+        let mut reader = reader_for(&records, KEY);
+        let mut load_calls = 0;
+        let values = reader
+            .get_many_cached(
+                root,
+                &keys,
+                |hash| cache.get(hash).cloned(),
+                |_: &[StructuralHash]| -> Result<Vec<Option<Vec<u8>>>, ()> {
+                    load_calls += 1;
+                    Ok(Vec::new())
+                },
+                |_, _| {},
+            )
+            .expect("fully cached lookups");
+
+        assert_eq!(
+            values,
+            vec![Some("1".to_string()), Some("2".to_string()), None]
+        );
+        assert_eq!(load_calls, 0, "a fully warm cache must not load");
+    }
+
+    #[test]
+    fn get_many_cached_populates_the_caller_cache_with_verified_misses() {
+        let (records, root) = multi_level_fixture();
+        let keys = (0..64_u64)
+            .map(|index| format!("key-{index}"))
+            .collect::<Vec<_>>();
+
+        let mut cold = reader_for(&records, KEY);
+        let mut cached = BTreeMap::new();
+        let expected = cold
+            .get_many_cached(
+                root,
+                &keys,
+                |_| None,
+                |hashes: &[StructuralHash]| {
+                    Ok::<_, ()>(
+                        hashes
+                            .iter()
+                            .map(|hash| records.get(hash).cloned())
+                            .collect(),
+                    )
+                },
+                |hash, node| {
+                    assert_eq!(node.structural_hash(), hash);
+                    cached.insert(hash, node);
+                },
+            )
+            .expect("cold lookups");
+        assert!(
+            !cached.is_empty(),
+            "cold run must populate the caller cache"
+        );
+
+        // A second reader starts with an empty internal cache and only the
+        // caller cache. Its batch loader panics, so any miss would fail.
+        let mut warm = reader_for(&records, KEY);
+        let warm_values = warm
+            .get_many_cached(
+                root,
+                &keys,
+                |hash| cached.get(hash).cloned(),
+                |_: &[StructuralHash]| -> Result<Vec<Option<Vec<u8>>>, ()> {
+                    panic!("a warm run must not call load_many")
+                },
+                |_, _| {},
+            )
+            .expect("warm lookups");
+
+        assert_eq!(warm_values, expected);
+    }
+
+    #[test]
+    fn get_many_cached_rejects_a_wrong_hash_cache_entry() {
+        let (records, root) = multi_level_fixture();
+        let other = *records
+            .keys()
+            .find(|hash| **hash != root)
+            .expect("fixture must have more than one node");
+        let wrong = VerifiedHamtNode::decode_v1_verified(
+            records.get(&other).expect("node exists"),
+            KEY,
+            other,
+        )
+        .expect("fixture node verifies");
+
+        let mut reader = reader_for(&records, KEY);
+        let error = reader
+            .get_many_cached(
+                root,
+                &["key-0".to_string()],
+                |_| Some(wrong.clone()),
+                |_: &[StructuralHash]| -> Result<Vec<Option<Vec<u8>>>, ()> { Ok(Vec::new()) },
+                |_, _| {},
+            )
+            .expect_err("a cache entry for the wrong hash must fail closed");
+
+        assert!(matches!(
+            error,
+            HamtReadError::Decode("verified node cache returned a node under the wrong hash")
+        ));
+    }
+
+    #[test]
+    fn get_many_batched_rejects_a_rehashed_leaf_in_the_wrong_slot() {
+        let leaf_key = "misplaced-leaf".to_string();
+        let leaf_hash = super::super::key_path_hash(KEY, &leaf_key);
+        let leaf_slot = super::super::bucket_index(&leaf_hash, 0);
+        let (query_key, query_hash) = (0..10_000)
+            .map(|index| {
+                let key = format!("query-{index}");
+                let hash = super::super::key_path_hash(KEY, &key);
+                (key, hash)
+            })
+            .find(|(_, hash)| super::super::bucket_index(hash, 0) != leaf_slot)
+            .expect("fixture has keys in multiple root slots");
+        let stored_slot = super::super::bucket_index(&query_hash, 0);
+        let datamap = 1_u32 << stored_slot;
+        let leaves = vec![(leaf_key, "value".to_string())];
+        let root_node = Arc::new(HamtNode {
+            datamap,
+            nodemap: 0,
+            structural_hash: HamtNode::compute_structural_hash(KEY, datamap, 0, &leaves, &[]),
+            leaves,
+            children: Vec::new(),
+        });
+        let root = root_node.structural_hash;
+        let mut records = BTreeMap::new();
+        collect(&root_node, &mut records);
+
+        let mut sequential = reader_for(&records, KEY);
+        assert!(matches!(
+            sequential.get_many(root, core::slice::from_ref(&query_key)),
+            Err(HamtReadError::Decode("leaf routed to wrong slot"))
+        ));
+
+        let mut batched = reader_for(&records, KEY);
+        assert!(matches!(
+            batched.get_many_batched(root, core::slice::from_ref(&query_key), |hashes| {
+                Ok(hashes
+                    .iter()
+                    .map(|hash| records.get(hash).cloned())
+                    .collect())
+            }),
+            Err(HamtReadError::Decode("leaf routed to wrong slot"))
+        ));
     }
 
     #[test]

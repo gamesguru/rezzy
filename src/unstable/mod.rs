@@ -1,6 +1,8 @@
-//! Unstable, experimental protocol scaffolding.
+//! Unstable, MSC-gated helpers.
 //!
-//! Everything under this module is gated by an `unstable-*` feature and is not
-//! part of the production state or federation paths.
+//! These modules are intentionally outside the stable auth/state APIs until the
+//! corresponding MSC is accepted and a room version opts in.
 
+#[cfg(feature = "unstable-msc00dd")]
 pub mod msc00dd;
+pub mod msc4511;
