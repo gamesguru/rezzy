@@ -7,9 +7,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use rezzy::merkle::causal::{
-    verify_multiproof_for_keys, verify_proof, CausalQueryKind, CausalSet,
-};
+use rezzy::merkle::causal::{verify_multiproof_for_keys, verify_proof, CausalQueryKind, CausalSet};
 
 extern crate alloc;
 

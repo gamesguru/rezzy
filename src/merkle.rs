@@ -13,6 +13,55 @@ mod merkle_keys;
 /// BLAKE3 digest size (32 bytes) used by MSC4511.
 pub const HASH_SIZE: usize = 32;
 
+// Spike-only BLAKE3 compression counter. It counts the block compressions
+// performed by `hash_parts` for the checkpoint reference.
+#[cfg(feature = "checkpoint-cost")]
+std::thread_local! {
+    static CHECKPOINT_HASH_COMPRESSIONS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Resets the spike-only BLAKE3 compression counter.
+#[cfg(feature = "checkpoint-cost")]
+pub fn reset_checkpoint_hash_compressions() {
+    CHECKPOINT_HASH_COMPRESSIONS.with(|counter| counter.set(0));
+}
+
+/// Returns the spike-only BLAKE3 compression count.
+#[must_use]
+pub fn checkpoint_hash_compressions() -> u64 {
+    #[cfg(feature = "checkpoint-cost")]
+    {
+        CHECKPOINT_HASH_COMPRESSIONS.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "checkpoint-cost"))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn count_checkpoint_hash_compressions(input_len: usize) {
+    #[cfg(feature = "checkpoint-cost")]
+    {
+        // Count data-block compressions and the BLAKE3 parent compressions
+        // needed to combine multiple 1 KiB chunks.
+        let blocks = input_len.saturating_add(63) / 64;
+        let chunks = input_len.saturating_add(1023) / 1024;
+        let compressions = blocks.max(1).saturating_add(chunks.saturating_sub(1));
+        CHECKPOINT_HASH_COMPRESSIONS.with(|counter| {
+            counter.set(
+                counter
+                    .get()
+                    .saturating_add(u64::try_from(compressions).unwrap_or(u64::MAX)),
+            );
+        });
+    }
+    #[cfg(not(feature = "checkpoint-cost"))]
+    {
+        let _ = input_len;
+    }
+}
+
 const LEAF_DST: &[u8] = b"msc4511:leaf:blake3:v1";
 const NODE_DST: &[u8] = b"msc4511:node:blake3:v1";
 const ROOT_DST: &[u8] = b"msc4511:root:blake3:v1";
@@ -787,6 +836,10 @@ const HASH_STACK_LIMIT: usize = 256;
 /// buffer, which skips `Hasher`'s ~1.9 KiB `cv_stack` and is measurably
 /// cheaper. Large payloads retain the streaming path.
 pub(crate) fn hash_parts(parts: &[&[u8]]) -> Hash {
+    let input_len = parts
+        .iter()
+        .fold(0_usize, |total, part| total.saturating_add(part.len()));
+    count_checkpoint_hash_compressions(input_len);
     let mut total = 0_usize;
     for part in parts {
         let Some(next) = total.checked_add(part.len()) else {
@@ -4860,7 +4913,7 @@ pub mod causal {
                 .insert(left_predecessor)
                 .insert(right_predecessor);
             assert_eq!(fork.chains.len(), 2);
-            assert!(!fork.members.is_empty());
+            assert_ne!(fork.members.len(), 0);
             assert!(fork.chains.iter().all(|chain| {
                 chain
                     .inserts
@@ -4983,7 +5036,7 @@ pub mod causal {
                 build_union_witness(&[(maximal_id, left.clone()), (covered_id, right.clone())])
                     .unwrap();
             let fork_expected = left.union(&right).insert(maximal_id).insert(covered_id);
-            assert!(fork.covers.is_empty());
+            assert_eq!(fork.covers.len(), 0);
             let mut missing_trusted = fork.predecessors.clone();
             let maximal_position = missing_trusted
                 .iter()
@@ -5929,5 +5982,25 @@ pub mod causal {
             let merged = empty.union(&single);
             assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&single)));
         }
+    }
+
+    #[cfg(feature = "checkpoint-cost")]
+    #[test]
+    fn checkpoint_cost_counts_blake3_tree_parent_compressions() {
+        let ids = alloc::vec![[0x42; 32]; 30];
+        crate::merkle::reset_checkpoint_hash_compressions();
+        crate::merkle::event_id_list_hash("prev_events", &ids).unwrap();
+
+        // Canonical JSON is 2 + 47 bytes per event ID. Add the leaf tag,
+        // field name, and NUL separator, then count data blocks and the
+        // parent compression for the two BLAKE3 chunks.
+        let input_len =
+            b"msc4511:leaf:blake3:v1".len() + "prev_events".len() + 1 + 2 + 47 * ids.len();
+        let blocks = input_len.div_ceil(64);
+        let chunks = input_len.div_ceil(1024);
+        assert_eq!(
+            crate::merkle::checkpoint_hash_compressions(),
+            u64::try_from(blocks + chunks - 1).unwrap()
+        );
     }
 }

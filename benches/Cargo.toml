@@ -18,7 +18,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["alloc", 
 imbl = { version = "7.0", default-features = false }
 libc = "0.2"
 mtxdb = { git = "https://github.com/Wombat-Foundation/mtxdb.git", rev = "3d33168f6e3c5d20d8c3674b6548b7be38026f0b", optional = true }
-rezzy = { path = "..", features = ["signing", "signing-consensus"] }
+rezzy = { path = "..", features = ["signing", "signing-consensus", "unstable-msc4511-checkpoint"] }
 rezzy-bench-gf256 = { path = "gf256" }
 rezzy-recon = { path = "../rezzy-recon", version = "0.6.0-rc.1" }
 roaring = { version = "0.11", default-features = false, features = ["std"] }
@@ -73,6 +73,11 @@ harness = false
 [[bench]]
 name = "patricia_ops"
 path = "patricia_ops.rs"
+harness = false
+
+[[bench]]
+name = "checkpoint_window"
+path = "checkpoint_window.rs"
 harness = false
 
 [[test]]

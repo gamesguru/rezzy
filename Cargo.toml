@@ -179,6 +179,8 @@ stress = []
 hashing = []
 unstable-refcount-gc = []
 unstable-msc00dd = []
+checkpoint-cost = ["std"]
+unstable-msc4511-checkpoint = ["checkpoint-cost"]
 
 [dependencies]
 rezzy-json.workspace = true
