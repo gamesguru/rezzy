@@ -174,8 +174,8 @@ pub fn detect_version(
 
 /// The single message for input with no `m.room.create` event.
 ///
-/// Used by the `--state-res` fallback path when the input has no create event,
-/// so its wording matches what detection used to report for the same condition.
+/// Returned by `run_cli` when no `--state-res` override is given and the input
+/// has no create event to detect a room version from.
 #[must_use]
 pub fn no_create_event_error() -> AppError {
     err!(
