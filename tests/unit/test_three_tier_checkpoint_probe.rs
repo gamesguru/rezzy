@@ -313,4 +313,40 @@ fn three_tier_checkpoint_reentry_with_explicit_power_fields() {
 
     assert_eq!(full.get(&power_key), Some(&"$suffix_bob".to_owned()));
     assert_eq!(seeded.get(&power_key), Some(&"$suffix_bob".to_owned()));
+
+    // Pruned-context variants (measured). Dropping only the *losing*
+    // pre-checkpoint power event changes nothing. Dropping the checkpoint's own
+    // winning power event (`$pl_override`, cited by `$suffix_bob`) silently
+    // flips the result: the join neither panics nor errors, it resolves
+    // `$suffix_alice`. So a pruned context is safe only if it retains every
+    // event the suffix cites that is part of the checkpoint state; a missing
+    // cited auth event is not a fail-closed condition in the current resolver.
+    for (dropped, expected) in [
+        (&["$pl_grant"][..], "$suffix_bob"),
+        (&["$pl_grant", "$pl_init"][..], "$suffix_bob"),
+        (&["$pl_override"][..], "$suffix_alice"),
+        (
+            &["$pl_grant", "$pl_override", "$pl_init"][..],
+            "$suffix_alice",
+        ),
+    ] {
+        let mut pruned = context.clone();
+        for d in dropped {
+            pruned.remove(*d);
+        }
+        let resolved = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+            rezzy::resolve_iterative_sort_rules(
+                rules,
+                rezzy::IterativeInputs::new(
+                    &unconflicted, &conflicted, &pruned, StateResVersion::V2_1,
+                    &mut rezzy::HashMap::new(), &String::new(),
+                ),
+            )
+        );
+        assert_eq!(
+            resolved.get(&power_key),
+            Some(&expected.to_owned()),
+            "pruned {dropped:?}"
+        );
+    }
 }
