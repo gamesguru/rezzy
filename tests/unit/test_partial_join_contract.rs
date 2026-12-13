@@ -559,3 +559,60 @@ fn heads_single_head_update_matches_full() {
         CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
     }
 }
+
+/// Trap 1: no post-hoc restoration. When every head replaces the checkpoint
+/// key with an unauthorized event, full v2.1 drops the key; the cache path must
+/// drop it too instead of resurrecting `$topic0`.
+#[test]
+fn heads_all_replace_with_rejected_events_drops_key() {
+    let mut events = base_events();
+    let bad1 = evs(
+        "$topic_bad1",
+        "m.room.topic",
+        "",
+        BOB,
+        &["$topic0"],
+        &["$create", "$alice_join", "$pl"],
+        60,
+        json!({"topic": "bad1"}),
+    );
+    let bad2 = evs(
+        "$topic_bad2",
+        "m.room.topic",
+        "",
+        BOB,
+        &["$topic0"],
+        &["$create", "$alice_join", "$pl"],
+        61,
+        json!({"topic": "bad2"}),
+    );
+    events.push(bad1.clone());
+    events.push(bad2.clone());
+    let ctx = ctx_of(events);
+
+    let sigma = map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic0"]].concat());
+    let delta1 = delta(&ctx, &["$topic_bad1"]);
+    let delta2 = delta(&ctx, &["$topic_bad2"]);
+    let full = full_of(
+        &ctx,
+        &[
+            map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic_bad1"]].concat()),
+            map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic_bad2"]].concat()),
+        ],
+    );
+
+    let resolution = heads_call(
+        &ctx,
+        &sigma,
+        &[delta1, delta2],
+        &["$topic0"],
+        &["$topic_bad1", "$topic_bad2"],
+    );
+    match resolution {
+        CheckpointResolution::Hit(s) => {
+            assert_eq!(s, full);
+            assert_eq!(s.get(&key_of(&ctx["$topic0"])), None);
+        }
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
+}
