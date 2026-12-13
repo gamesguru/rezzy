@@ -52,3 +52,5 @@ mod test_state_at_fast_path;
 mod test_tombstone;
 mod test_utils;
 mod test_v2_power_events;
+
+mod test_checkpoint_compositionality;

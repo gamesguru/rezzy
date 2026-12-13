@@ -192,3 +192,172 @@ fn stale_citation_authorized_under_both_is_not_caught_by_forward_extremity() {
         "check_auth_with_context: {with_ctx:?}"
     );
 }
+
+/// A committed prefix resolves the competing `$pl_grant` / `$pl_override`
+/// events to `$pl_override`. Two suffix heads descend from the merge event;
+/// one cites the losing grant and the other cites the winner. Both suffix
+/// power-level updates are authored by Alice, who has PL 100 in either auth
+/// view. The full resolver sees `$pl_grant` in only one suffix auth chain,
+/// while a checkpoint-seeded join has only `$pl_override` in its base.
+#[test]
+fn losing_precheckpoint_power_event_reenters_full_auth_difference() {
+    let mut create = create();
+    create.depth = 1;
+    let mut alice_join = member("$alice_join", ALICE, ALICE, "join");
+    alice_join.depth = 2;
+    alice_join.prev_events = vec!["$create".into()];
+    alice_join.auth_events = vec!["$create".into()];
+
+    let mut pl_init = power_levels("$pl_init", json!({"@alice:example.com": 100}));
+    pl_init.depth = 3;
+    pl_init.prev_events = vec!["$alice_join".into()];
+    pl_init.auth_events = vec!["$alice_join".into()];
+
+    let mut grant = power_levels(
+        "$pl_grant",
+        json!({"@alice:example.com": 100, "@bob:example.com": 50}),
+    );
+    grant.depth = 4;
+    grant.prev_events = vec!["$pl_init".into()];
+    grant.auth_events = vec!["$alice_join".into(), "$pl_init".into()];
+
+    let mut override_event = power_levels(
+        "$pl_override",
+        json!({"@alice:example.com": 100, "@bob:example.com": 0}),
+    );
+    override_event.depth = 4;
+    override_event.prev_events = vec!["$pl_init".into()];
+    override_event.auth_events = vec!["$alice_join".into(), "$pl_init".into()];
+
+    let mut checkpoint = make_event(
+        "$checkpoint_merge",
+        "m.room.message",
+        None,
+        ALICE,
+        json!({"msgtype": "m.text", "body": "checkpoint merge"}),
+    );
+    checkpoint.depth = 5;
+    checkpoint.prev_events = vec!["$pl_grant".into(), "$pl_override".into()];
+    checkpoint.auth_events = vec!["$alice_join".into(), "$pl_override".into()];
+
+    let mut suffix_grant = power_levels(
+        "$suffix_grant",
+        json!({"@alice:example.com": 100, "@bob:example.com": 25}),
+    );
+    suffix_grant.depth = 6;
+    suffix_grant.prev_events = vec!["$checkpoint_merge".into()];
+    suffix_grant.auth_events = vec!["$alice_join".into(), "$pl_grant".into()];
+
+    let mut suffix_override = power_levels(
+        "$suffix_override",
+        json!({"@alice:example.com": 100, "@bob:example.com": 10}),
+    );
+    suffix_override.depth = 6;
+    suffix_override.prev_events = vec!["$checkpoint_merge".into()];
+    suffix_override.auth_events = vec!["$alice_join".into(), "$pl_override".into()];
+
+    let events = [
+        create,
+        alice_join,
+        pl_init,
+        grant,
+        override_event,
+        checkpoint,
+        suffix_grant,
+        suffix_override,
+    ];
+    let event_context: rezzy::HashMap<String, LeanEvent> = events
+        .iter()
+        .cloned()
+        .map(|event| (event.event_id.clone(), event))
+        .collect();
+
+    // Verify the stale-auth branch is accepted by the forward-extremity
+    // receipt path: the sender is authorized against both cited and current
+    // power-level events, while that path supplies no Rule 2.2 auth context.
+    let mut auth_state = RoomState::new();
+    for id in ["$create", "$alice_join", "$pl_grant"] {
+        put(&mut auth_state, &event_context[id]);
+    }
+    let mut current_state = RoomState::new();
+    for id in ["$create", "$alice_join", "$pl_override"] {
+        put(&mut current_state, &event_context[id]);
+    }
+    assert_eq!(
+        validate_forward_extremity(
+            &event_context["$suffix_grant"],
+            &auth_state,
+            &current_state,
+            StateResVersion::V2_1,
+            None,
+        ),
+        ForwardExtremityResult::Valid
+    );
+
+    // The two suffix tips differ only at the power-level key; all other
+    // checkpoint state is shared. This models the full resolver's input maps.
+    let mut head_grant = rezzy::PersistentOrdMap::new();
+    let mut head_override = rezzy::PersistentOrdMap::new();
+    for (id, into_grant, into_override) in [
+        ("$create", true, true),
+        ("$alice_join", true, true),
+        ("$suffix_grant", true, false),
+        ("$suffix_override", false, true),
+    ] {
+        let event = &event_context[id];
+        let key = (
+            rezzy::basespec::event_types::EventType::from(event.event_type.as_str()),
+            event.state_key.clone().unwrap_or_default(),
+        );
+        if into_grant {
+            head_grant.insert(key.clone(), id.to_owned());
+        }
+        if into_override {
+            head_override.insert(key, id.to_owned());
+        }
+    }
+    let full = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_state_maps_with(rules, &[head_grant, head_override], &event_context, StateResVersion::V2_1)
+    );
+
+    // Checkpoint-seeded resolution has the resolved prefix (`$pl_override`)
+    // as its base and only the two suffix events as conflict candidates. The
+    // losing pre-checkpoint grant remains available for auth lookup but is not
+    // a candidate in this partial join.
+    let unconflicted = crate::utils_extra::build_unconflicted_state_from_ids(
+        &event_context,
+        &["$create", "$alice_join", "$pl_override"],
+    );
+    let conflicted: rezzy::HashMap<String, LeanEvent> = ["$suffix_grant", "$suffix_override"]
+        .into_iter()
+        .map(|id| (id.to_owned(), event_context[id].clone()))
+        .collect();
+    let seeded = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_iterative_sort_rules(
+            rules,
+            rezzy::IterativeInputs::new(
+                &unconflicted,
+                &conflicted,
+                &event_context,
+                StateResVersion::V2_1,
+                &mut rezzy::HashMap::new(),
+                &String::new(),
+            ),
+        )
+    );
+
+    let power_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.power_levels"),
+        String::new(),
+    );
+    eprintln!(
+        "full PL={:?}; seeded PL={:?}",
+        full.get(&power_key),
+        seeded.get(&power_key)
+    );
+    assert_ne!(
+        full.get(&power_key),
+        seeded.get(&power_key),
+        "expected the full-history auth_difference to reintroduce $pl_grant"
+    );
+}
