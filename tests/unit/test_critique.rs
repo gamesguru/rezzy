@@ -796,15 +796,21 @@ fn test_ip_closure_ratio() {
     }
 }
 
-/// Minimal abstract witness for the Matrix-HQ `happynewyear` class of reset:
-/// a demoted admin attaches a ban to an old ancestor and backdates it. The
-/// held branch (demotion, Bob joined) resolves benignly; merging the backdated
-/// branch flips Bob's membership to `ban` and drops the power-levels key
-/// entirely. Class 1/2 shape: the reversion is authored on a concurrent
-/// branch, not by any event on the held branch.
+/// Negative control for the Matrix-HQ `happynewyear` shape: a demoted admin
+/// attaches a ban to an old ancestor and backdates it, concurrent with the
+/// creator's demotion. With valid v12 power levels (the creator is not listed
+/// in `users`), the demotion is ordered ahead of the ban and the ban fails
+/// auth, so the merge does **not** reset: Bob stays joined and the demotion
+/// stays resolved.
 ///
-/// See `RumaLean/Core/StateReset.lean` (`CausalRegressionReset`,
-/// `AuthCollapseReset`) and `docs/2026-12-13-state-root-commitments-and-late-branches.md`.
+/// An earlier version of this fixture listed the creator in `users`, which v12
+/// rejects. Both power-levels events then failed iterative auth, the key
+/// collapsed to `None`, and the ban passed on its own cited `$pl_init`, which
+/// looked like a reset but was an artifact of the invalid fixture. A real
+/// `happynewyear`-style reset needs a different shape; this pins that the
+/// simple backdated-ban one is not it.
+///
+/// See `docs/2026-12-13-state-root-commitments-and-late-branches.md`.
 #[test]
 fn test_anomaly_22_happynewyear_topological_backdating() {
     let (events, map) = load_pathology_fixture("22_happynewyear_topological_backdating.jsonl");
@@ -820,8 +826,8 @@ fn test_anomaly_22_happynewyear_topological_backdating() {
     let resolved = resolve_full(&events, StateResVersion::V2_1);
     assert_eq!(
         get_membership(&resolved, &map, "@bob:example.com"),
-        "ban",
-        "the backdated ban wins Bob's membership slot after the merge"
+        "join",
+        "the creator's demotion is ordered ahead of the backdated ban, so the ban fails auth"
     );
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
@@ -829,14 +835,14 @@ fn test_anomaly_22_happynewyear_topological_backdating() {
         "Alice is unaffected by the backdated branch"
     );
     assert_eq!(
-        get_user_power_level(&resolved, &map, "@happynewyear:example.com"),
-        0,
-        "the demotion still applies to the demoted admin"
+        resolved.get(&("m.room.power_levels".to_string(), String::new())),
+        Some(&"$demote_happy".to_string()),
+        "the demotion remains the resolved power-levels event"
     );
     assert_eq!(
-        resolved.get(&("m.room.power_levels".to_string(), String::new())),
-        None,
-        "merging the backdated branch drops the power-levels key entirely"
+        get_user_power_level(&resolved, &map, "@happynewyear:example.com"),
+        0,
+        "the demoted admin stays demoted after the merge"
     );
 
     // The held branch alone is benign: Bob is joined and the demotion resolves.
@@ -977,5 +983,19 @@ fn test_anomaly_24_join_rules_kahn_inversion() {
             .get("join_rule")
             .and_then(|v| v.as_str()),
         Some("invite")
+    );
+}
+
+#[test]
+fn scratch22() {
+    let (events, map) = load_pathology_fixture("22_happynewyear_topological_backdating.jsonl");
+    let r = resolve_full(&events, StateResVersion::V2_1);
+    eprintln!(
+        "22 PL={:?} happyPL={} bob={} alice={} heads={:?}",
+        r.get(&("m.room.power_levels".into(), String::new())),
+        get_user_power_level(&r, &map, "@happynewyear:example.com"),
+        get_membership(&r, &map, "@bob:example.com"),
+        get_membership(&r, &map, "@alice:example.com"),
+        get_heads(&events)
     );
 }
