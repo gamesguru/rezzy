@@ -922,3 +922,60 @@ fn test_anomaly_23_dangling_redaction_missing_prev() {
         "backfilling the missing prev restores Bob's join"
     );
 }
+
+/// Kahn-phase (Class 1) inversion for a power event: `$jr_old` (Bob, PL 50) is
+/// a strict causal ancestor of `$jr_new` (Alice, PL 100), yet the merge resolves
+/// the older `public` rules. Reverse-topological power ordering emits the
+/// higher-PL descendant first, and the lower-PL ancestor is applied last, so it
+/// overwrites the newer `invite` lockdown. The descendant branch alone resolves
+/// to `invite`, so the reversion is introduced only by the merge.
+///
+/// This is the live `m.room.join_rules` witness for Class 1 in
+/// `RumaLean/Core/StateReset.lean`; it is the Kahn-phase counterpart to the
+/// mainline/timestamp witness.
+#[test]
+fn test_anomaly_24_join_rules_kahn_inversion() {
+    let (events, map) = load_pathology_fixture("24_join_rules_kahn_inversion.jsonl");
+    assert_eq!(
+        get_heads(&events),
+        vec!["$a_msg".to_string(), "$b_msg".to_string()],
+        "the merge joins the old public branch and the newer invite branch"
+    );
+
+    let resolved = resolve_full(&events, StateResVersion::V2_1);
+    let winner = resolved
+        .get(&("m.room.join_rules".to_string(), String::new()))
+        .expect("join_rules is resolved");
+    assert_eq!(
+        winner, "$jr_old",
+        "the causally older, lower-PL join_rules event wins the merge"
+    );
+    assert_eq!(
+        map[winner]
+            .content
+            .get("join_rule")
+            .and_then(|v| v.as_str()),
+        Some("public"),
+        "the resolved rule is the older public rule, not the newer invite lockdown"
+    );
+
+    // The lockdown branch on its own does what its author intended.
+    let lockdown: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_id != "$a_msg" && e.event_id != "$merge")
+        .cloned()
+        .collect();
+    let lockdown_map = to_event_map(&lockdown);
+    let lockdown_resolved = resolve_full(&lockdown, StateResVersion::V2_1);
+    let lockdown_winner = lockdown_resolved
+        .get(&("m.room.join_rules".to_string(), String::new()))
+        .expect("the lockdown branch still resolves join_rules");
+    assert_eq!(lockdown_winner, "$jr_new");
+    assert_eq!(
+        lockdown_map[lockdown_winner]
+            .content
+            .get("join_rule")
+            .and_then(|v| v.as_str()),
+        Some("invite")
+    );
+}
