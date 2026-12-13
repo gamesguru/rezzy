@@ -179,6 +179,7 @@ fn whole_snapshot_seed_shadows_contested_keys() {
 /// contested snapshot keys are left to the suffix, so the checkpoint base can
 /// no longer shadow the suffix winner.
 #[test]
+#[allow(deprecated)]
 fn resolve_from_checkpoint_strips_contested_keys() {
     let d = dag();
     let f = full(&d);
@@ -210,6 +211,7 @@ fn resolve_from_checkpoint_strips_contested_keys() {
 /// If every suffix candidate for a contested key is rejected, the checkpoint
 /// value survives instead of the key disappearing from resolved state.
 #[test]
+#[allow(deprecated)]
 fn resolve_from_checkpoint_restores_rejected_contested_keys() {
     let d = dag();
     let mut bad = make_event(
@@ -283,6 +285,7 @@ fn full_of(ctx: &rezzy::HashMap<String, LeanEvent>, heads: &[Map]) -> Map {
         rezzy::resolve_state_maps_with(rules, heads, ctx, StateResVersion::V2_1))
 }
 
+#[allow(deprecated)]
 fn from_checkpoint(ctx: &rezzy::HashMap<String, LeanEvent>, sigma: &Map, suffix: &[&str]) -> Map {
     let suffix: rezzy::HashMap<String, LeanEvent> = suffix
         .iter()
@@ -439,4 +442,120 @@ fn checkpoint_wrapper_diverges_asymmetric_backdated_topic() {
     // candidate, so `$topic1` wins unconditionally.
     assert_eq!(full.get(&k), Some(&"$topic0".to_owned()));
     assert_eq!(seeded.get(&k), Some(&"$topic1".to_owned()));
+}
+
+// ---- resolve_from_checkpoint_heads: hit/miss cache ----
+
+use rezzy::{CacheMissReason, CheckpointResolution};
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn delta(ctx: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> Map {
+    map_of(ctx, ids)
+}
+
+fn heads_call(
+    ctx: &rezzy::HashMap<String, LeanEvent>,
+    sigma: &Map,
+    deltas: &[Map],
+    frontier: &[&str],
+    suffix: &[&str],
+) -> CheckpointResolution<String> {
+    rezzy::resolve_from_checkpoint_heads(
+        sigma,
+        deltas,
+        &ids(frontier),
+        &ids(suffix),
+        ctx,
+        StateResVersion::V2_1,
+    )
+}
+
+fn sigma_of(ctx: &rezzy::HashMap<String, LeanEvent>) -> Map {
+    map_of(ctx, &[&SHARED[..], &["$bob_ban", "$topic0"]].concat())
+}
+
+/// The asymmetric backdated topic is a hit and now equals full resolution
+/// (the checkpoint topic competes, so the backdated one no longer wins).
+#[test]
+fn heads_asymmetric_backdated_topic_hits_and_matches_full() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let full = full_of(
+        &ctx,
+        &[
+            map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic1"]].concat()),
+            sigma.clone(),
+        ],
+    );
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]) {
+        CheckpointResolution::Hit(s) => assert_eq!(s, full),
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
+}
+
+/// The stale rejoin over a checkpoint ban must miss (and full resolution keeps
+/// the ban), so a caller falling back gets the right answer.
+#[test]
+fn heads_stale_rejoin_over_ban_misses() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [delta(&ctx, &["$bob_rejoin"]), Map::new()];
+    assert!(matches!(
+        heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$bob_rejoin"]),
+        CheckpointResolution::Miss(
+            CacheMissReason::StalePreCheckpointAuth(_)
+                | CacheMissReason::ContestedCheckpointAuthKey(_)
+        )
+    ));
+}
+
+/// A suffix event citing an event that is not in the context is a miss, not a
+/// silently different answer.
+#[test]
+fn heads_missing_cited_auth_misses() {
+    let mut events = base_events();
+    events.retain(|e| e.event_id != "$bob_join");
+    let ctx = ctx_of(events);
+    let sigma = sigma_of(&ctx);
+    // $bob_join is gone from the context, but σ still maps Bob's key to the ban.
+    let deltas = [delta(&ctx, &["$bob_rejoin"]), Map::new()];
+    let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$bob_rejoin"]);
+    assert!(matches!(r, CheckpointResolution::Miss(_)), "{r:?}");
+}
+
+/// A head whose predecessor is neither suffix nor frontier is not dominated.
+#[test]
+fn heads_bypassing_predecessor_misses() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    // Declare a frontier that does not contain $topic1's predecessor.
+    let r = heads_call(&ctx, &sigma, &deltas, &["$pl"], &["$topic1"]);
+    assert!(matches!(
+        r,
+        CheckpointResolution::Miss(CacheMissReason::HeadNotDominated(_))
+    ));
+}
+
+/// A single head: the suffix topic replaces the checkpoint's. Full and cache agree.
+#[test]
+fn heads_single_head_update_matches_full() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [delta(&ctx, &["$topic1"])];
+    let full = full_of(
+        &ctx,
+        &[map_of(
+            &ctx,
+            &[&SHARED[..], &["$bob_ban", "$topic1"]].concat(),
+        )],
+    );
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]) {
+        CheckpointResolution::Hit(s) => assert_eq!(s, full),
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
 }

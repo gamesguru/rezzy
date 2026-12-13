@@ -420,6 +420,7 @@ fn losing_precheckpoint_power_event_smoke_probe() {
 /// rather than assuming that a checkpoint call drops those ordering inputs.
 #[test]
 #[allow(clippy::too_many_lines)]
+#[allow(deprecated)]
 fn three_tier_losing_branch_with_complete_auth_context_smoke_probe() {
     const CAROL: &str = "@carol:example.com";
     const BOB: &str = "@bob:example.com";

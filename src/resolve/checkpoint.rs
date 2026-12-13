@@ -108,6 +108,9 @@ where
 /// contract instead of asking callers to hand-split snapshot keys.
 #[must_use]
 #[allow(clippy::implicit_hasher)]
+#[deprecated(
+    note = "diverges from full resolution on auth keys and asymmetric heads; use resolve_from_checkpoint_heads"
+)]
 pub fn resolve_from_checkpoint_rules<
     R: Rules,
     Id: EventId,
@@ -157,7 +160,10 @@ where
 
 /// [`resolve_from_checkpoint_rules`] with the stable rule set.
 #[must_use]
-#[allow(clippy::implicit_hasher)]
+#[allow(clippy::implicit_hasher, deprecated)]
+#[deprecated(
+    note = "diverges from full resolution on auth keys and asymmetric heads; use resolve_from_checkpoint_heads"
+)]
 pub fn resolve_from_checkpoint<
     Id: EventId,
     C: EventContent + Clone,
@@ -176,6 +182,7 @@ pub fn resolve_from_checkpoint<
 where
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
+    #[allow(deprecated)]
     resolve_from_checkpoint_rules(
         Stable,
         checkpoint_state,
@@ -184,5 +191,288 @@ where
         version,
         pl_cache,
         empty_key,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Branch-local cache with a runtime hit condition
+// ---------------------------------------------------------------------------
+
+/// Why a checkpoint-seeded resolution declined to answer. A miss is always
+/// safe: the caller falls back to full-history resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheMissReason<Id> {
+    /// A cited or required event is not in the supplied context.
+    MissingAuthEvent(Id),
+    /// An event cites history that is neither in the suffix nor the
+    /// checkpoint state (a superseded or bypassing pre-checkpoint event).
+    StalePreCheckpointAuth(Id),
+    /// An auth-typed checkpoint event is itself contested by the suffix.
+    ContestedCheckpointAuthKey(Id),
+    /// An auth edge leaves the suffix and lands on a checkpoint event whose
+    /// key is contested.
+    AuthCrossesContestedKey(Id),
+    /// A checkpoint event kept by some head cites an event outside the
+    /// unconflicted checkpoint state.
+    AsymmetricCheckpointAuthLeak(Id),
+    /// A non-power conflicted event orders by a power-levels event below the
+    /// checkpoint.
+    MainlineBelowCheckpoint(Id),
+    /// A suffix event has a predecessor outside the suffix and the checkpoint
+    /// frontier, or a head delta names an event outside the suffix.
+    HeadNotDominated(Id),
+    /// No heads were supplied.
+    NoHeads,
+}
+
+/// Outcome of [`resolve_from_checkpoint_heads_rules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointResolution<Id> {
+    /// The hit condition held; the state equals full-history resolution.
+    Hit(SharedState<Id>),
+    /// The hit condition failed; resolve from full history instead.
+    Miss(CacheMissReason<Id>),
+}
+
+const AUTH_TYPES: [&str; 5] = [
+    "m.room.create",
+    "m.room.member",
+    "m.room.power_levels",
+    "m.room.join_rules",
+    "m.room.third_party_invite",
+];
+const POWER_LEVELS: &str = "m.room.power_levels";
+
+fn key_of<Id, C>(event: &LeanEvent<Id, C>) -> (EventType, alloc::string::String) {
+    (
+        EventType::from(event.event_type.as_str()),
+        event.state_key.clone().unwrap_or_default(),
+    )
+}
+
+/// Resolves the heads `checkpoint_state ⊕ head_deltas[i]` using only the
+/// checkpoint and the suffix, or reports why that is not safe.
+///
+/// This is a cache, not a new semantics: full-history resolution remains the
+/// specification. It partitions state exactly as full resolution does (a key is
+/// unconflicted only if every head agrees; a head that did not touch a key
+/// keeps the checkpoint value, which then competes with the others), runs the
+/// same resolver, and supplies the auth difference computed over the suffix
+/// alone. That is exact only when the hit checks below pass, because then no
+/// event behind the checkpoint can enter the auth difference, the conflicted
+/// subgraph or mainline ordering:
+///
+/// * **H1** every suffix event's predecessors are in the suffix or the
+///   checkpoint `frontier`, and every delta value is a suffix event;
+/// * **H2** walking `auth_events` from each head's conflicted events, every
+///   edge leaving the suffix lands on a checkpoint event that is unconflicted
+///   (so its whole auth cone cancels out of the difference); a checkpoint
+///   event kept by some head must cite only unconflicted checkpoint events;
+/// * **H3** no auth-typed checkpoint event is itself contested;
+/// * **H4** every non-power conflicted event orders by a power-levels event in
+///   the suffix or the checkpoint's own.
+///
+/// `event_context` must contain the checkpoint state events and the suffix
+/// events, and must not need anything older. `suffix_ids` names the suffix.
+/// The hit conditions are sufficient, not necessary: a miss does not mean the
+/// answers would differ. The conditions are checked by differential tests, not
+/// proved; see `docs/4511-checkpoint-compositionality.md`.
+#[must_use]
+#[allow(clippy::implicit_hasher, clippy::too_many_lines)]
+pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S: BuildHasher>(
+    rules: R,
+    checkpoint_state: &SharedState<alloc::string::String>,
+    head_deltas: &[SharedState<alloc::string::String>],
+    frontier: &[alloc::string::String],
+    suffix_ids: &[alloc::string::String],
+    event_context: &HashMap<alloc::string::String, LeanEvent<alloc::string::String, C>, S>,
+    version: StateResVersion,
+) -> CheckpointResolution<alloc::string::String> {
+    type Id = alloc::string::String;
+    use CacheMissReason as M;
+    let miss = |r| CheckpointResolution::Miss(r);
+    if head_deltas.is_empty() {
+        return miss(M::NoHeads);
+    }
+    let suffix: FastSet<&Id> = suffix_ids.iter().collect();
+    let frontier: FastSet<&Id> = frontier.iter().collect();
+
+    // H1: causal domination.
+    for id in suffix_ids {
+        let Some(event) = event_context.get(id) else {
+            return miss(M::MissingAuthEvent(id.clone()));
+        };
+        for prev in &event.prev_events {
+            if !suffix.contains(prev) && !frontier.contains(prev) {
+                return miss(M::HeadNotDominated(prev.clone()));
+            }
+        }
+    }
+    for delta in head_deltas {
+        for id in delta.values() {
+            if !suffix.contains(id) {
+                return miss(M::HeadNotDominated(id.clone()));
+            }
+        }
+    }
+
+    // Partition exactly like full resolution: a key is conflicted unless every
+    // head holds the same value (an untouched head holds the checkpoint's).
+    let head_value = |i: usize, key: &(EventType, Id)| {
+        head_deltas[i]
+            .get(key)
+            .or_else(|| checkpoint_state.get(key))
+            .cloned()
+    };
+    let mut touched: FastSet<(EventType, Id)> = FastSet::default();
+    for delta in head_deltas {
+        for key in delta.keys() {
+            touched.insert(key.clone());
+        }
+    }
+    let mut conflicted_keys: FastSet<(EventType, Id)> = FastSet::default();
+    let mut conflicted_ids: FastSet<Id> = FastSet::default();
+    for key in &touched {
+        let first = head_value(0, key);
+        if (1..head_deltas.len()).any(|i| head_value(i, key) != first) {
+            conflicted_keys.insert(key.clone());
+            for i in 0..head_deltas.len() {
+                if let Some(id) = head_value(i, key) {
+                    conflicted_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    // A cited event is acceptable only if it is a suffix event, or a
+    // checkpoint event whose key no head contests.
+    let in_unconflicted = |id: &Id| -> Result<bool, CacheMissReason<Id>> {
+        let event = event_context
+            .get(id)
+            .ok_or_else(|| M::MissingAuthEvent(id.clone()))?;
+        let key = key_of(event);
+        if checkpoint_state.get(&key) != Some(id) {
+            return Err(M::StalePreCheckpointAuth(id.clone()));
+        }
+        Ok(!conflicted_keys.contains(&key))
+    };
+
+    let mut checked: FastSet<Id> = FastSet::default();
+    let mut power_checks: Vec<&LeanEvent<Id, C>> = Vec::new();
+    let mut chains: Vec<FastSet<Id>> = Vec::with_capacity(head_deltas.len());
+    for i in 0..head_deltas.len() {
+        let mut chain: FastSet<Id> = FastSet::default();
+        let mut stack: Vec<Id> = Vec::new();
+        let seeds: Vec<Id> = conflicted_keys
+            .iter()
+            .filter_map(|key| head_value(i, key))
+            .collect();
+        for seed in &seeds {
+            let event = &event_context[seed];
+            if suffix.contains(seed) {
+                if checked.insert(seed.clone()) {
+                    power_checks.push(event);
+                }
+                stack.extend(event.auth_events.iter().cloned());
+            } else {
+                // A checkpoint event kept by this head while another head
+                // contests the key.
+                if AUTH_TYPES.contains(&event.event_type.as_str()) {
+                    return miss(M::ContestedCheckpointAuthKey(seed.clone()));
+                }
+                if checked.insert(seed.clone()) {
+                    power_checks.push(event);
+                }
+                for a in &event.auth_events {
+                    match in_unconflicted(a) {
+                        Ok(true) => {}
+                        Ok(false) => return miss(M::AsymmetricCheckpointAuthLeak(a.clone())),
+                        Err(r) => return miss(r),
+                    }
+                }
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if suffix.contains(&id) {
+                if chain.insert(id.clone()) {
+                    let event = &event_context[&id];
+                    if checked.insert(id.clone()) {
+                        power_checks.push(event);
+                    }
+                    stack.extend(event.auth_events.iter().cloned());
+                }
+            } else {
+                match in_unconflicted(&id) {
+                    Ok(true) => {}
+                    Ok(false) => return miss(M::AuthCrossesContestedKey(id)),
+                    Err(r) => return miss(r),
+                }
+            }
+        }
+        chains.push(chain);
+    }
+
+    // H4: non-power conflicted events must not order below the checkpoint.
+    let sigma_pl = checkpoint_state
+        .get(&(EventType::from(POWER_LEVELS), alloc::string::String::new()))
+        .cloned();
+    for event in power_checks {
+        if event.event_type == POWER_LEVELS {
+            continue;
+        }
+        for a in &event.auth_events {
+            let Some(cited) = event_context.get(a) else {
+                return miss(M::MissingAuthEvent(a.clone()));
+            };
+            if cited.event_type == POWER_LEVELS
+                && !suffix.contains(a)
+                && sigma_pl.as_ref() != Some(a)
+            {
+                return miss(M::MainlineBelowCheckpoint(a.clone()));
+            }
+        }
+    }
+
+    let auth_diff = crate::resolve::multi::chain_difference(&chains);
+    let heads: Vec<SharedState<Id>> = head_deltas
+        .iter()
+        .map(|delta| {
+            let mut state = checkpoint_state.clone();
+            for (key, id) in delta {
+                state.insert(key.clone(), id.clone());
+            }
+            state
+        })
+        .collect();
+    CheckpointResolution::Hit(crate::resolve::multi::resolve_with(
+        rules,
+        &heads,
+        event_context,
+        version,
+        None,
+        None,
+        Some(&auth_diff),
+    ))
+}
+
+/// [`resolve_from_checkpoint_heads_rules`] with the stable rule set.
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn resolve_from_checkpoint_heads<C: EventContent + Clone, S: BuildHasher>(
+    checkpoint_state: &SharedState<alloc::string::String>,
+    head_deltas: &[SharedState<alloc::string::String>],
+    frontier: &[alloc::string::String],
+    suffix_ids: &[alloc::string::String],
+    event_context: &HashMap<alloc::string::String, LeanEvent<alloc::string::String, C>, S>,
+    version: StateResVersion,
+) -> CheckpointResolution<alloc::string::String> {
+    resolve_from_checkpoint_heads_rules(
+        Stable,
+        checkpoint_state,
+        head_deltas,
+        frontier,
+        suffix_ids,
+        event_context,
+        version,
     )
 }
