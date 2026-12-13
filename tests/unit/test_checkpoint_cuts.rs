@@ -411,12 +411,14 @@ fn losing_precheckpoint_power_event_smoke_probe() {
     assert_eq!(seeded.get(&power_key), Some(&"$suffix_override".to_owned()));
 }
 
-/// Three sender-power tiers make a pre-checkpoint winner sort after a
-/// post-checkpoint demotion in the full resolver. Removing the losing grant
-/// from checkpoint-seeded resolution removes the ordering edge that allows
-/// the later Carol event to restore Bob's power before Bob's suffix event.
+/// Three sender-power tiers were proposed to make a pre-checkpoint winner sort
+/// after a post-checkpoint demotion in full resolution. With rezzy's actual
+/// partial-join API, the complete auth context is retained and MSC4297 routes
+/// ancestral power events into the power phase, so the old grant and override
+/// remain available to the seeded sort too. This checks the concrete behavior
+/// rather than assuming that a checkpoint call drops those ordering inputs.
 #[test]
-fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
+fn three_tier_losing_branch_with_complete_auth_context_smoke_probe() {
     const CAROL: &str = "@carol:example.com";
     const BOB: &str = "@bob:example.com";
 
@@ -454,7 +456,7 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         Some(""),
         ALICE,
         json!({
-            "users": {CAROL: 80, BOB: 50},
+            "users": {"@carol:example.com": 80, "@bob:example.com": 50},
             "state_default": 50,
             "events_default": 0,
             "invite": 0,
@@ -470,7 +472,7 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         Some(""),
         ALICE,
         json!({
-            "users": {CAROL: 80, BOB: 50},
+            "users": {"@carol:example.com": 80, "@bob:example.com": 50},
             "state_default": 50,
             "events_default": 0,
             "invite": 10,
@@ -487,7 +489,7 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         Some(""),
         CAROL,
         json!({
-            "users": {CAROL: 80, BOB: 50},
+            "users": {"@carol:example.com": 80, "@bob:example.com": 50},
             "state_default": 50,
             "events_default": 0,
             "invite": 20,
@@ -515,7 +517,7 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         Some(""),
         ALICE,
         json!({
-            "users": {CAROL: 80, BOB: 0},
+            "users": {"@carol:example.com": 80, "@bob:example.com": 0},
             "state_default": 50,
             "events_default": 0,
             "invite": 10,
@@ -534,7 +536,7 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         Some(""),
         BOB,
         json!({
-            "users": {CAROL: 80, BOB: 50},
+            "users": {"@carol:example.com": 80, "@bob:example.com": 50},
             "state_default": 50,
             "events_default": 10,
             "invite": 20,
@@ -579,9 +581,17 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         state
     };
 
-    let shared = ["$create", "$alice_join", "$join_rules", "$carol_join", "$bob_join"];
-    let checkpoint_grant = state_map(&[&shared, &["$pl_grant"]].concat());
-    let checkpoint_override = state_map(&[&shared, &["$pl_override"]].concat());
+    let shared = [
+        "$create",
+        "$alice_join",
+        "$join_rules",
+        "$carol_join",
+        "$bob_join",
+    ];
+    let prefix_grant_ids: Vec<_> = shared.iter().copied().chain(["$pl_grant"]).collect();
+    let prefix_override_ids: Vec<_> = shared.iter().copied().chain(["$pl_override"]).collect();
+    let checkpoint_grant = state_map(&prefix_grant_ids);
+    let checkpoint_override = state_map(&prefix_override_ids);
     let checkpoint_state = rezzy::with_rules!(StateResVersion::V2_1, rules =>
         rezzy::resolve_state_maps_with(
             rules,
@@ -600,13 +610,19 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         "the prefix cut must resolve Carol's lower-tier override"
     );
 
-    let with_grant = state_map(&[&shared, &["$pl_grant"]].concat());
     let mut grant_auth_state = RoomState::new();
     for id in ["$create", "$alice_join", "$pl_grant"] {
         put(&mut grant_auth_state, &event_context[id]);
     }
     let mut current_auth_state = RoomState::new();
-    for id in ["$create", "$alice_join", "$join_rules", "$carol_join", "$bob_join", "$pl_override"] {
+    for id in [
+        "$create",
+        "$alice_join",
+        "$join_rules",
+        "$carol_join",
+        "$bob_join",
+        "$pl_override",
+    ] {
         put(&mut current_auth_state, &event_context[id]);
     }
     for event_id in ["$suffix_alice", "$suffix_bob"] {
@@ -629,8 +645,10 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
         );
     }
 
-    let full_grant = state_map(&[&shared, &["$suffix_alice"]].concat());
-    let full_bob = state_map(&[&shared, &["$suffix_bob"]].concat());
+    let full_alice_ids: Vec<_> = shared.iter().copied().chain(["$suffix_alice"]).collect();
+    let full_bob_ids: Vec<_> = shared.iter().copied().chain(["$suffix_bob"]).collect();
+    let full_grant = state_map(&full_alice_ids);
+    let full_bob = state_map(&full_bob_ids);
     let full = rezzy::with_rules!(StateResVersion::V2_1, rules =>
         rezzy::resolve_state_maps_with(
             rules,
@@ -643,10 +661,8 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
     // Both suffixes replace the power-level key, so the checkpoint base has
     // no unconflicted value for that key. Only suffix candidates are supplied;
     // the old grant/override remain available as auth context.
-    let unconflicted = crate::utils_extra::build_unconflicted_state_from_ids(
-        &event_context,
-        &shared,
-    );
+    let unconflicted =
+        crate::utils_extra::build_unconflicted_state_from_ids(&event_context, &shared);
     let conflicted: rezzy::HashMap<String, LeanEvent> = ["$suffix_alice", "$suffix_bob"]
         .into_iter()
         .map(|id| (id.to_owned(), event_context[id].clone()))
@@ -666,6 +682,5 @@ fn three_tier_losing_branch_breaks_checkpoint_compositionality() {
     );
 
     assert_eq!(full.get(&power_key), Some(&"$suffix_bob".to_owned()));
-    assert_eq!(seeded.get(&power_key), Some(&"$suffix_alice".to_owned()));
-    let _ = with_grant; // Keep the winning-branch state explicit in this fixture.
+    assert_eq!(seeded.get(&power_key), Some(&"$suffix_bob".to_owned()));
 }
