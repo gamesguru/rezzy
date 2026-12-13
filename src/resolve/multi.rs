@@ -192,6 +192,37 @@ where
     C: EventContent + Clone,
     S: core::hash::BuildHasher,
 {
+    resolve_with_scope(
+        rules,
+        state_maps,
+        event_context,
+        version,
+        reachability,
+        caches,
+        precomputed_auth_diff,
+        mainline_floor,
+        None,
+    )
+}
+
+/// [`resolve_with`] with an explicit MSC4297 conflicted-subgraph scope.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_with_scope<R: crate::basespec::rules::Rules, Id, C, S>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
+    version: StateResVersion,
+    reachability: Option<&crate::resolve::reachability::RangePrefilterReachability<Id>>,
+    caches: Option<&mut ForkResolveCaches<Id, C>>,
+    precomputed_auth_diff: Option<&[Id]>,
+    mainline_floor: Option<&Id>,
+    subgraph_scope: Option<&FastSet<Id>>,
+) -> SharedState<Id>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
     let (auth_cache, mainline_cache) = match caches {
         Some(caches) => {
             let rules_type = Some(core::any::TypeId::of::<R>());
@@ -218,6 +249,7 @@ where
             mainline_cache,
             precomputed_auth_diff,
             mainline_floor,
+            subgraph_scope,
         },
     )
     .0
@@ -678,6 +710,10 @@ struct ResolveOptions<'a, Id, C, K> {
     /// resolved power-level event) instead of following its auth chain into
     /// pre-checkpoint history.
     mainline_floor: Option<&'a Id>,
+    /// Restrict the MSC4297 conflicted-subgraph walk to these events. The
+    /// checkpoint path passes `X ∪ C_0`, so the walk cannot leave the suffix
+    /// even when the caller supplies the full `event_context`.
+    subgraph_scope: Option<&'a FastSet<Id>>,
 }
 
 /// Resolves parent state maps and returns the result with the candidate keys
@@ -713,6 +749,7 @@ where
         mainline_cache,
         precomputed_auth_diff,
         mainline_floor,
+        subgraph_scope,
     } = options;
     assert!(
         !state_maps.is_empty(),
@@ -771,7 +808,18 @@ where
 
     // For V2.1+ rooms, compute the conflicted subgraph (MSC4297).
     if R::includes_msc4297_conflicted_subgraph(version) {
-        let subgraph_ids: Vec<Id> = if let Some(reachability) = reachability {
+        let subgraph_ids: Vec<Id> = if let Some(scope) = subgraph_scope {
+            // The checkpoint path supplies its suffix (plus the conflicted
+            // state values) as the scope. Nothing outside it can carry a new
+            // auth-ordering effect under H2/H3, and walking past it would
+            // re-read pre-checkpoint history.
+            compute_v2_1_subgraph(
+                event_context.iter().filter(|(id, _)| scope.contains(*id)),
+                &conflicted_ids,
+            )
+            .into_keys()
+            .collect()
+        } else if let Some(reachability) = reachability {
             crate::resolve::subgraph::conflicted_subgraph_ids_with_index(
                 event_context,
                 reachability,
@@ -920,6 +968,7 @@ where
             mainline_cache: None,
             precomputed_auth_diff: None,
             mainline_floor: None,
+            subgraph_scope: None,
         },
     );
 

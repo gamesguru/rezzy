@@ -1133,3 +1133,283 @@ fn checkpoint_heads_deterministic_differential_fuzz() {
     );
     eprintln!("checkpoint differential fuzz: {counts:?} / {CASES} cases");
 }
+
+/// Finding A: a non-power suffix event that reaches a pre-checkpoint power
+/// event only through an unconflicted auth event (here `$jr` -> `$pl_old`) does
+/// not inherit that position. The mainline lookup follows only the event's own
+/// direct `m.room.power_levels` auth edge, so both conflicted topics clamp to
+/// `mainline.len()` and the timestamp decides. The checkpoint's mainline floor
+/// must preserve exactly that relative order.
+#[test]
+fn heads_indirect_pl_via_unconflicted_auth_keeps_mainline_order() {
+    let ctx = ctx_of(vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE, "room_version": "10"}),
+        ),
+        evs(
+            "$aj",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl_old",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj"],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$jr",
+            "m.room.join_rules",
+            "",
+            ALICE,
+            &["$pl_old"],
+            &["$create", "$aj", "$pl_old"],
+            4,
+            json!({"join_rule": "public"}),
+        ),
+        evs(
+            "$pl_new",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj", "$pl_old"],
+            5,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic0",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_new"],
+            &["$create", "$aj", "$pl_new"],
+            6,
+            json!({"topic": "base"}),
+        ),
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$aj", "$jr"],
+            100,
+            json!({"topic": "one"}),
+        ),
+        evs(
+            "$topic2",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$aj"],
+            10,
+            json!({"topic": "two"}),
+        ),
+    ]);
+    let sigma = map_of(&ctx, &["$create", "$aj", "$jr", "$pl_new", "$topic0"]);
+    let deltas = [delta(&ctx, &["$topic1"]), delta(&ctx, &["$topic2"])];
+    let full = full_of(
+        &ctx,
+        &[
+            map_of(&ctx, &["$create", "$aj", "$jr", "$pl_new", "$topic1"]),
+            map_of(&ctx, &["$create", "$aj", "$jr", "$pl_new", "$topic2"]),
+        ],
+    );
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1", "$topic2"]) {
+        CheckpointResolution::Hit(state) => assert_eq!(state, full),
+        CheckpointResolution::Miss(reason) => panic!("expected hit, got {reason:?}"),
+    }
+}
+
+/// Room v12 events need not cite `m.room.create`, so a pruned context can drop
+/// it without any auth edge noticing. That would silently disable the v12
+/// creator's infinite power, so the wrapper must miss instead.
+#[test]
+fn heads_pruned_context_without_create_misses() {
+    let mut ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    ctx.remove("$create");
+    let r = heads_call(
+        &ctx,
+        &sigma,
+        &[delta(&ctx, &["$topic1"]), Map::new()],
+        &["$topic0"],
+        &["$topic1"],
+    );
+    assert!(
+        matches!(&r, CheckpointResolution::Miss(CacheMissReason::MissingAuthEvent(id)) if id == "$create"),
+        "{r:?}"
+    );
+}
+
+/// The checkpoint power-level event is the mainline floor and the H4 target, so
+/// a context that pages it out cannot resolve the suffix correctly either.
+#[test]
+fn heads_pruned_context_without_checkpoint_pl_misses() {
+    let mut ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    ctx.remove("$pl");
+    let r = heads_call(
+        &ctx,
+        &sigma,
+        &[delta(&ctx, &["$topic1"]), Map::new()],
+        &["$topic0"],
+        &["$topic1"],
+    );
+    assert!(
+        matches!(&r, CheckpointResolution::Miss(CacheMissReason::MissingAuthEvent(id)) if id == "$pl"),
+        "{r:?}"
+    );
+}
+
+/// Unconflicted suffix state is shared auth prefix too. `$bob_name` is held by
+/// both heads, so its auth closure (`$bob_join`) is in every head's chain and
+/// is not in the auth difference. A prefix of `σ \ C_0` alone forgets that and
+/// re-runs `$bob_join` in pass 2, resurrecting Bob after the kick/unban.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn heads_unconflicted_suffix_auth_closure_is_common_prefix() {
+    let ctx = ctx_of(vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE, "room_version": "10"}),
+        ),
+        evs(
+            "$aj",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj"],
+            3,
+            json!({"users": {"@alice:example.com": 100, "@bob:example.com": 50}}),
+        ),
+        evs(
+            "$jr",
+            "m.room.join_rules",
+            "",
+            ALICE,
+            &["$pl"],
+            &["$create", "$aj", "$pl"],
+            4,
+            json!({"join_rule": "public"}),
+        ),
+        evs(
+            "$bob_join",
+            "m.room.member",
+            BOB,
+            BOB,
+            &["$jr"],
+            &["$create", "$jr", "$pl"],
+            5,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$bob_name",
+            "m.room.name",
+            "",
+            BOB,
+            &["$bob_join"],
+            &["$create", "$bob_join", "$pl"],
+            6,
+            json!({"name": "n"}),
+        ),
+        evs(
+            "$bob_kick",
+            "m.room.member",
+            BOB,
+            ALICE,
+            &["$bob_name"],
+            &["$create", "$aj", "$bob_join", "$pl"],
+            10,
+            json!({"membership": "leave"}),
+        ),
+        evs(
+            "$bob_ban",
+            "m.room.member",
+            BOB,
+            ALICE,
+            &["$jr"],
+            &["$create", "$aj", "$pl"],
+            20,
+            json!({"membership": "ban"}),
+        ),
+        evs(
+            "$bob_unban",
+            "m.room.member",
+            BOB,
+            ALICE,
+            &["$bob_name", "$bob_ban"],
+            &["$create", "$aj", "$bob_ban", "$pl"],
+            30,
+            json!({"membership": "leave"}),
+        ),
+    ]);
+    let sigma = map_of(&ctx, &["$create", "$aj", "$pl", "$jr"]);
+    let d0 = delta(&ctx, &["$bob_name", "$bob_kick"]);
+    let d1 = delta(&ctx, &["$bob_name", "$bob_unban"]);
+    let mut h0 = sigma.clone();
+    let mut h1 = sigma.clone();
+    for (k, v) in &d0 {
+        h0.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &d1 {
+        h1.insert(k.clone(), v.clone());
+    }
+    let full = full_of(&ctx, &[h0, h1]);
+    let r = heads_call(
+        &ctx,
+        &sigma,
+        &[d0, d1],
+        &["$jr"],
+        &[
+            "$bob_join",
+            "$bob_name",
+            "$bob_kick",
+            "$bob_ban",
+            "$bob_unban",
+        ],
+    );
+    match r {
+        CheckpointResolution::Hit(state) => {
+            assert_eq!(state, full, "Hit diverged from full v2.1");
+        }
+        CheckpointResolution::Miss(reason) => {
+            panic!("the U_X closure case should be a cache hit, got {reason:?}");
+        }
+    }
+}

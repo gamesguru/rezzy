@@ -286,6 +286,7 @@ fn gen(seed: u64) -> Case {
     let n = 1 + r.below(6);
     let mut suffix: Vec<String> = Vec::new();
     let mut suffix_pl: Vec<String> = Vec::new();
+    let mut suffix_members: Vec<String> = Vec::new();
     for i in 0..n {
         let id = format!("$x{i}");
         // prev: nonempty random subset of frontier ∪ earlier suffix events.
@@ -331,6 +332,13 @@ fn gen(seed: u64) -> Case {
         if r.chance(60) {
             auth.push(s("$jr"));
         }
+        // Cite a suffix membership transition, not only a prefix join. An
+        // unconflicted suffix state event whose closure runs through such a
+        // member is shared by every head even though the member key itself may
+        // be conflicted; it must stay out of the auth difference.
+        if !suffix_members.is_empty() && r.chance(30) {
+            auth.push(r.pick(&suffix_members).clone());
+        }
         // Drop a cited event now and then.
         if r.chance(10) {
             let k = r.below(auth.len());
@@ -361,6 +369,7 @@ fn gen(seed: u64) -> Case {
             ),
             3 => {
                 let m = *r.pick(&["join", "leave"]);
+                suffix_members.push(id.clone());
                 mk(
                     &id,
                     "m.room.member",
@@ -374,6 +383,7 @@ fn gen(seed: u64) -> Case {
             }
             4 => {
                 let m = *r.pick(&["ban", "leave", "invite"]);
+                suffix_members.push(id.clone());
                 mk(
                     &id,
                     "m.room.member",
@@ -385,16 +395,19 @@ fn gen(seed: u64) -> Case {
                     json!({"membership": m}),
                 )
             }
-            5 => mk(
-                &id,
-                "m.room.member",
-                CAROL,
-                CAROL,
-                &prev,
-                &auth,
-                ets,
-                json!({"membership": "join"}),
-            ),
+            5 => {
+                suffix_members.push(id.clone());
+                mk(
+                    &id,
+                    "m.room.member",
+                    CAROL,
+                    CAROL,
+                    &prev,
+                    &auth,
+                    ets,
+                    json!({"membership": "join"}),
+                )
+            }
             6 => {
                 let bp = *r.pick(&[0i64, 50, 100]);
                 suffix_pl.push(id.clone());

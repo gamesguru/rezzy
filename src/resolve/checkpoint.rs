@@ -329,6 +329,26 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         }
     }
 
+    // Room v12 events need not cite `m.room.create` in `auth_events`, so a
+    // pruned context can omit it while every other check still passes. Full
+    // resolution would then lose the v12 creator's infinite power. Require the
+    // checkpoint's create and power-level events to be present up front.
+    if let Some(create) = checkpoint_state.get(&(
+        EventType::from("m.room.create"),
+        alloc::string::String::new(),
+    )) {
+        if !event_context.contains_key(create) {
+            return miss(M::MissingAuthEvent(create.clone()));
+        }
+    }
+    if let Some(pl) =
+        checkpoint_state.get(&(EventType::from(POWER_LEVELS), alloc::string::String::new()))
+    {
+        if !event_context.contains_key(pl) {
+            return miss(M::MissingAuthEvent(pl.clone()));
+        }
+    }
+
     // Partition exactly like full resolution: a key is conflicted unless every
     // head holds the same value (an untouched head holds the checkpoint's).
     let head_value = |i: usize, key: &(EventType, Id)| {
@@ -394,7 +414,13 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
             .filter_map(|key| head_value(i, key))
             .collect();
         for seed in &seeds {
-            let event = &event_context[seed];
+            let event = event_context
+                .get(seed)
+                .ok_or_else(|| M::MissingAuthEvent(seed.clone()));
+            let event = match event {
+                Ok(e) => e,
+                Err(r) => return miss(r),
+            };
             if suffix.contains(seed) {
                 if checked.insert(seed.clone()) {
                     power_checks.push(event);
@@ -475,8 +501,49 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
     // why H2 inspects its direct auth edges.
     let mut common_prefix: FastSet<Id> = FastSet::default();
     for (key, id) in checkpoint_state {
-        if !conflicted_keys.contains(key) {
+        if !touched.contains(key) {
             common_prefix.insert(id.clone());
+        }
+    }
+    // Unconflicted suffix state `U_X` is held by every head, so its auth
+    // closure inside the suffix is shared too. Every edge leaving the suffix
+    // must land on a current, unconflicted checkpoint event.
+    let mut stack: Vec<Id> = Vec::new();
+    for key in &touched {
+        if conflicted_keys.contains(key) {
+            continue;
+        }
+        if let Some(id) = head_value(0, key) {
+            stack.push(id);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !suffix.contains(&id) {
+            // A head that unanimously deleted a key never reaches here; a
+            // checkpoint value on an unconflicted key is `U_σ` itself.
+            continue;
+        }
+        if !common_prefix.insert(id.clone()) {
+            continue;
+        }
+        let Some(event) = event_context.get(&id) else {
+            return miss(M::MissingAuthEvent(id));
+        };
+        for a in &event.auth_events {
+            if suffix.contains(a) {
+                stack.push(a.clone());
+            } else {
+                // A superseded checkpoint event cited from unconflicted state
+                // is in every head's chain, so it is common too; an event on
+                // a conflicted key is not.
+                let Some(cited) = event_context.get(a) else {
+                    return miss(M::MissingAuthEvent(a.clone()));
+                };
+                if conflicted_keys.contains(&key_of(cited)) {
+                    return miss(M::AuthCrossesContestedKey(a.clone()));
+                }
+                common_prefix.insert(a.clone());
+            }
         }
     }
     let conflicted_vec: Vec<Id> = conflicted_ids.iter().cloned().collect();
@@ -499,7 +566,10 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         Err(id) => return miss(M::MissingAuthEvent(id)),
     };
 
-    CheckpointResolution::Hit(crate::resolve::multi::resolve_with(
+    let mut subgraph_scope: FastSet<Id> = suffix_ids.iter().cloned().collect();
+    subgraph_scope.extend(conflicted_ids.iter().cloned());
+
+    CheckpointResolution::Hit(crate::resolve::multi::resolve_with_scope(
         rules,
         &heads,
         event_context,
@@ -508,6 +578,7 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         None,
         Some(&auth_diff),
         sigma_pl.as_ref(),
+        Some(&subgraph_scope),
     ))
 }
 
