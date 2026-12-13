@@ -93,5 +93,4 @@ Development is test-first: write the failing test, then the fix.
 For maximum speed, build with the `release-max-perf` profile (see `Cargo.toml`)
 and `RUSTFLAGS="-C target-cpu=native"`.
 
-[MSC4242]: https://github.com/matrix-org/matrix-spec-proposals/pull/4242
 [MSC4297]: https://github.com/matrix-org/matrix-spec-proposals/pull/4297

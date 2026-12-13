@@ -603,6 +603,291 @@ fn heads_does_not_traverse_unconflicted_checkpoint_auth() {
     }
 }
 
+/// Edge 1: the checkpoint topic was created against `$pl_old`, but the
+/// checkpoint state selects `$pl_new`. A head that keeps the topic must not be
+/// allowed to hide the stale power citation behind the common prefix.
+#[test]
+fn heads_prefix_pl_churn_behind_asymmetric_topic_misses() {
+    let events = vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE}),
+        ),
+        evs(
+            "$aj",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl_old",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj"],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$pl_new",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$pl_old"],
+            &["$create", "$aj", "$pl_old"],
+            4,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic0",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_new"],
+            &["$create", "$aj", "$pl_old"],
+            5,
+            json!({"topic": "old"}),
+        ),
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$aj", "$pl_new"],
+            6,
+            json!({"topic": "new"}),
+        ),
+    ];
+    let ctx = ctx_of(events);
+    let sigma = map_of(&ctx, &["$create", "$aj", "$pl_new", "$topic0"]);
+    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]);
+    assert!(
+        matches!(
+            r,
+            CheckpointResolution::Miss(
+                CacheMissReason::StalePreCheckpointAuth(_)
+                    | CacheMissReason::MainlineBelowCheckpoint(_)
+            )
+        ),
+        "{r:?}"
+    );
+}
+
+/// Edge 1, membership variant: the checkpoint topic cites Alice's first join,
+/// while her current membership is a later rejoin.
+#[test]
+fn heads_prefix_member_churn_behind_asymmetric_topic_misses() {
+    let events = vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE}),
+        ),
+        evs(
+            "$aj1",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$aj2",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$aj1"],
+            &["$create", "$aj1"],
+            3,
+            json!({"membership": "leave"}),
+        ),
+        evs(
+            "$aj3",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$aj2"],
+            &["$create", "$aj2"],
+            4,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj3"],
+            &["$create", "$aj3"],
+            5,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic0",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl"],
+            &["$create", "$aj1", "$pl"],
+            6,
+            json!({"topic": "old"}),
+        ),
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$aj3", "$pl"],
+            7,
+            json!({"topic": "new"}),
+        ),
+    ];
+    let ctx = ctx_of(events);
+    let sigma = map_of(&ctx, &["$create", "$aj3", "$pl", "$topic0"]);
+    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]);
+    assert!(
+        matches!(
+            r,
+            CheckpointResolution::Miss(
+                CacheMissReason::StalePreCheckpointAuth(_)
+                    | CacheMissReason::MainlineBelowCheckpoint(_)
+            )
+        ),
+        "{r:?}"
+    );
+}
+
+/// Edge 2: both heads replace the checkpoint power-level event, so
+/// `σ(PL) ∈ σ \ U`. A head that cites it must not have that citation treated
+/// as common prefix.
+#[test]
+fn heads_contested_checkpoint_pl_is_not_common_prefix() {
+    let events = vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE}),
+        ),
+        evs(
+            "$aj",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl_sigma",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj"],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$pl1",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$pl_sigma"],
+            &["$create", "$aj", "$pl_sigma"],
+            4,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$pl2",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$pl_sigma"],
+            &["$create", "$aj"],
+            5,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+    ];
+    let ctx = ctx_of(events);
+    let sigma = map_of(&ctx, &["$create", "$aj", "$pl_sigma"]);
+    let deltas = [delta(&ctx, &["$pl1"]), delta(&ctx, &["$pl2"])];
+    let r = heads_call(&ctx, &sigma, &deltas, &["$pl_sigma"], &["$pl1", "$pl2"]);
+    assert!(
+        matches!(
+            r,
+            CheckpointResolution::Miss(CacheMissReason::ContestedCheckpointAuthKey(_))
+        ),
+        "{r:?}"
+    );
+}
+
+/// Edge 3: a suffix event may not cite an event in `C_0 ∩ σ`, so no
+/// MSC4297 auth path can enter the checkpoint through a contested event.
+#[test]
+fn heads_suffix_cannot_cite_contested_checkpoint_event() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let mut bad = evs(
+        "$topic_bad",
+        "m.room.topic",
+        "",
+        ALICE,
+        &["$topic1"],
+        &["$create", "$alice_join", "$pl", "$topic0"],
+        11,
+        json!({"topic": "bad"}),
+    );
+    bad.auth_events.push("$topic0".to_owned());
+    let mut ctx = ctx;
+    ctx.insert(bad.event_id.clone(), bad.clone());
+    let mut delta1 = delta(&ctx, &["$topic1"]);
+    delta1.insert(key_of(&bad), bad.event_id.clone());
+    let r = heads_call(
+        &ctx,
+        &sigma,
+        &[delta1, Map::new()],
+        &["$topic0"],
+        &["$topic1", "$topic_bad"],
+    );
+    assert!(
+        matches!(
+            r,
+            CheckpointResolution::Miss(
+                CacheMissReason::AuthCrossesContestedKey(_)
+                    | CacheMissReason::StalePreCheckpointAuth(_)
+            )
+        ),
+        "{r:?}"
+    );
+}
+
 /// A suffix event citing an event that is not in the context is a miss, not a
 /// silently different answer.
 #[test]

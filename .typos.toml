@@ -6,6 +6,7 @@ fo = "fo"
 fpr = "fpr"
 Ba = "Ba"
 Ptd = "Ptd"
+anc = "anc"
 
 [default]
 # Deliberately malformed JSON literals in rezzy-json invalid-input tests.

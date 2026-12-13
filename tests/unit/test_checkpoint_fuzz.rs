@@ -119,12 +119,28 @@ fn gen(seed: u64) -> Case {
     } else {
         json!({"@alice:example.com": 100})
     };
+    // Prefix churn: an older power-levels event that the checkpoint replaced.
+    // Checkpoint events may still cite it (stale auth behind σ).
+    let pl_old = r.chance(40);
+    if pl_old {
+        evs.push(mk(
+            "$pl_old",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &[s("$aj")],
+            &[s("$create"), s("$aj")],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ));
+    }
+    let pl_prev = if pl_old { "$pl_old" } else { "$aj" };
     evs.push(mk(
         "$pl",
         "m.room.power_levels",
         "",
         ALICE,
-        &[s("$aj")],
+        &[s(pl_prev)],
         &[s("$create"), s("$aj")],
         3,
         json!({"users": users}),
@@ -227,13 +243,20 @@ fn gen(seed: u64) -> Case {
         sigma_ids.push(s("$bob_inv"));
     }
     let pl_auth = vec![s("$create"), s("$aj"), s("$pl")];
+    // Checkpoint events citing the superseded power-levels event.
+    let stale_pl_auth = vec![s("$create"), s("$aj"), s("$pl_old")];
+    let topic_auth = if pl_old && r.chance(50) {
+        &stale_pl_auth
+    } else {
+        &pl_auth
+    };
     evs.push(mk(
         "$topic0",
         "m.room.topic",
         "",
         ALICE,
         &[last.clone()],
-        &pl_auth,
+        topic_auth,
         50,
         json!({"topic": "t0"}),
     ));
@@ -246,7 +269,11 @@ fn gen(seed: u64) -> Case {
             "",
             ALICE,
             &[s("$topic0")],
-            &pl_auth,
+            if pl_old && r.chance(50) {
+                &stale_pl_auth
+            } else {
+                &pl_auth
+            },
             51,
             json!({"name": "n0"}),
         ));

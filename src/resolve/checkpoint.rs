@@ -467,12 +467,21 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         })
         .collect();
 
-    // The auth difference is walked over the suffix only: the checkpoint state
-    // is the shared prefix, so the routine never fetches or traverses its auth
-    // closure (which may not even be in `event_context`).
+    // The auth difference is walked over the suffix and any contested
+    // checkpoint events that survive on a head. Only the unconflicted
+    // checkpoint state `U = σ \ C_0` is a shared prefix, so the routine never
+    // fetches or traverses its auth closure (which may not even be in
+    // `event_context`). A contested checkpoint event is still walked, which is
+    // why H2 inspects its direct auth edges.
+    let mut common_prefix: FastSet<Id> = FastSet::default();
+    for (key, id) in checkpoint_state {
+        if !conflicted_keys.contains(key) {
+            common_prefix.insert(id.clone());
+        }
+    }
     let conflicted_vec: Vec<Id> = conflicted_ids.iter().cloned().collect();
     let auth_diff = match crate::resolve::multi::auth_difference_until_common(
-        checkpoint_state,
+        &common_prefix,
         &heads,
         &conflicted_vec,
         |id, with_auth| {

@@ -368,17 +368,19 @@ pub(crate) fn chain_difference<Id: EventId>(chains: &[FastSet<Id>]) -> Vec<Id> {
 
 /// Computes the auth difference for states that sit above a checkpoint.
 ///
-/// `common_state` is the resolved checkpoint state. By the caller's contract
+/// `common_prefix` is the set of checkpoint events that every head agrees on
+/// (`U = σ \ C_0`), not the whole checkpoint state. By the caller's contract
 /// every event in it is shared by all `state_maps`' auth closures, so the walk
 /// treats it as a common prefix: it never fetches or traverses those events,
 /// and therefore never needs pre-checkpoint history. Everything outside the
-/// prefix is walked exactly like [`auth_difference`].
+/// prefix is walked exactly like [`auth_difference`], including contested
+/// checkpoint events in `C_0 ∩ σ` that survive on a head.
 ///
 /// This is the checkpoint-aware counterpart of [`auth_difference`]: the latter
 /// expands the unconflicted state's auth closure up front, which requires the
 /// whole (potentially unbounded) pre-checkpoint context.
 pub(crate) fn auth_difference_until_common<Id, K>(
-    common_state: &SharedState<Id, K>,
+    common_prefix: &FastSet<Id>,
     state_maps: &[SharedState<Id, K>],
     conflicted_ids: &[Id],
     mut event_auth: impl FnMut(&Id, bool) -> Option<(u64, Vec<Id>)>,
@@ -387,7 +389,7 @@ where
     Id: EventId,
     K: Ord + Clone,
 {
-    let common: FastSet<Id> = common_state.values().cloned().collect();
+    let common = common_prefix;
     let conflicted: FastSet<&Id> = conflicted_ids.iter().collect();
 
     let mut chains = Vec::with_capacity(state_maps.len());
@@ -399,7 +401,7 @@ where
                 continue;
             }
             let (_, auth_ids) = event_auth(id, true).ok_or_else(|| id.clone())?;
-            enqueue_conflicted_auth_events(auth_ids, &common, &mut visited, &mut stack);
+            enqueue_conflicted_auth_events(auth_ids, common, &mut visited, &mut stack);
         }
 
         let mut chain = FastSet::default();
@@ -408,7 +410,7 @@ where
                 continue;
             }
             let (_, auth_ids) = event_auth(&id, true).ok_or_else(|| id.clone())?;
-            enqueue_conflicted_auth_events(auth_ids, &common, &mut visited, &mut stack);
+            enqueue_conflicted_auth_events(auth_ids, common, &mut visited, &mut stack);
             chain.insert(id);
         }
         chains.push(chain);
