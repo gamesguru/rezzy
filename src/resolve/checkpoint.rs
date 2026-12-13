@@ -26,6 +26,19 @@
 //! to decide. If every suffix candidate for a contested key is rejected, the
 //! checkpoint's value is restored, because the checkpoint remains the
 //! authoritative state behind the cut.
+//!
+//! # Known limitation: not equivalent to full resolution
+//!
+//! This helper takes a flat set of suffix events, so it cannot tell which
+//! heads changed a contested key and which kept the checkpoint value. It
+//! therefore (1) never offers the checkpoint value as a competing candidate,
+//! so a backdated suffix event can beat it, and (2) removes contested keys,
+//! including `m.room.member` and `m.room.power_levels`, from the base during
+//! iterative auth, so a suffix event can be auth-checked as if the checkpoint's
+//! ban or power levels did not exist. See
+//! `tests/unit/test_partial_join_contract.rs`
+//! (`checkpoint_wrapper_diverges_*`). Do not use it where the suffix may touch
+//! auth keys decided at the checkpoint until it takes per-head deltas.
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateKey, StateResVersion};

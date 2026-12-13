@@ -244,3 +244,199 @@ fn resolve_from_checkpoint_restores_rejected_contested_keys() {
     ));
     assert_eq!(s.get(&key_of(&ctx["$topic0"])), Some(&"$topic0".to_owned()));
 }
+
+// ---- resolve_from_checkpoint vs full resolution on contested checkpoint keys ----
+
+const BOB: &str = "@bob:example.com";
+
+#[allow(clippy::too_many_arguments)]
+fn evs(
+    id: &str,
+    ty: &str,
+    key: &str,
+    sender: &str,
+    prev: &[&str],
+    auth: &[&str],
+    ts: u64,
+    c: rezzy::JsonValue,
+) -> LeanEvent {
+    let mut e = make_event(id, ty, Some(key), sender, c);
+    e.origin_server_ts = ts;
+    e.power_level = if sender == ALICE { 100 } else { 0 };
+    e.prev_events = prev.iter().map(|s| (*s).to_owned()).collect();
+    e.auth_events = auth.iter().map(|s| (*s).to_owned()).collect();
+    e
+}
+
+type Map = rezzy::PersistentOrdMap<(rezzy::basespec::event_types::EventType, String), String>;
+
+fn map_of(ctx: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> Map {
+    let mut m = rezzy::PersistentOrdMap::new();
+    for id in ids {
+        m.insert(key_of(&ctx[*id]), (*id).to_owned());
+    }
+    m
+}
+
+fn full_of(ctx: &rezzy::HashMap<String, LeanEvent>, heads: &[Map]) -> Map {
+    rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_state_maps_with(rules, heads, ctx, StateResVersion::V2_1))
+}
+
+fn from_checkpoint(ctx: &rezzy::HashMap<String, LeanEvent>, sigma: &Map, suffix: &[&str]) -> Map {
+    let suffix: rezzy::HashMap<String, LeanEvent> = suffix
+        .iter()
+        .map(|id| ((*id).to_owned(), ctx[*id].clone()))
+        .collect();
+    rezzy::resolve_from_checkpoint(
+        sigma,
+        &suffix,
+        ctx,
+        StateResVersion::V2_1,
+        &mut rezzy::HashMap::new(),
+        &String::new(),
+    )
+}
+
+fn base_events() -> Vec<LeanEvent> {
+    vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": "@alice:example.com", "room_version": "10"}),
+        ),
+        evs(
+            "$alice_join",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$alice_join"],
+            &["$create", "$alice_join"],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$jr",
+            "m.room.join_rules",
+            "",
+            ALICE,
+            &["$pl"],
+            &["$create", "$alice_join", "$pl"],
+            4,
+            json!({"join_rule": "public"}),
+        ),
+        evs(
+            "$bob_join",
+            "m.room.member",
+            BOB,
+            BOB,
+            &["$jr"],
+            &["$create", "$jr", "$pl"],
+            5,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$bob_ban",
+            "m.room.member",
+            BOB,
+            ALICE,
+            &["$bob_join"],
+            &["$create", "$alice_join", "$pl", "$bob_join"],
+            6,
+            json!({"membership": "ban"}),
+        ),
+        evs(
+            "$topic0",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$bob_ban"],
+            &["$create", "$alice_join", "$pl"],
+            50,
+            json!({"topic": "checkpoint"}),
+        ),
+        // Suffix: Bob rejoins, citing his pre-ban join (stale), on top of the ban.
+        evs(
+            "$bob_rejoin",
+            "m.room.member",
+            BOB,
+            BOB,
+            &["$topic0"],
+            &["$create", "$jr", "$pl", "$bob_join"],
+            60,
+            json!({"membership": "join"}),
+        ),
+        // Suffix: a topic with a backdated timestamp, same power-level context.
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$alice_join", "$pl"],
+            10,
+            json!({"topic": "backdated"}),
+        ),
+    ]
+}
+
+fn ctx_of(events: Vec<LeanEvent>) -> rezzy::HashMap<String, LeanEvent> {
+    events
+        .into_iter()
+        .map(|e| (e.event_id.clone(), e))
+        .collect()
+}
+
+const SHARED: [&str; 4] = ["$create", "$alice_join", "$pl", "$jr"];
+
+/// A suffix event on a key the checkpoint already decided (here a ban) is
+/// evaluated by the wrapper with the checkpoint's ban stripped from the
+/// partial state, so the rejoin can pass against its stale cited join.
+/// Full resolution keeps the ban as a candidate and rejects the rejoin.
+#[test]
+fn checkpoint_wrapper_diverges_stale_rejoin_over_checkpoint_ban() {
+    let ctx = ctx_of(base_events());
+    let sigma = map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic0"]].concat());
+    let h_rejoin = map_of(&ctx, &[&SHARED[..], &["$bob_rejoin", "$topic0"]].concat());
+    let full = full_of(&ctx, &[h_rejoin, sigma.clone()]);
+    let seeded = from_checkpoint(&ctx, &sigma, &["$bob_rejoin"]);
+    let k = key_of(&ctx["$bob_join"]);
+    // KNOWN BUG, pinned: not an endorsement. Full keeps the ban; the wrapper
+    // lets the stale rejoin unban Bob. (A real caller may soft-fail the rejoin
+    // at ingestion, but soft-failed events still reach resolution.)
+    assert_eq!(full.get(&k), Some(&"$bob_ban".to_owned()));
+    assert_eq!(seeded.get(&k), Some(&"$bob_rejoin".to_owned()));
+}
+
+/// Asymmetric branches: one head keeps the checkpoint topic, the other sets a
+/// backdated one. Full resolution orders both; the wrapper never sees the
+/// checkpoint topic as a candidate.
+#[test]
+fn checkpoint_wrapper_diverges_asymmetric_backdated_topic() {
+    let ctx = ctx_of(base_events());
+    let sigma = map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic0"]].concat());
+    let h_new = map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic1"]].concat());
+    let full = full_of(&ctx, &[h_new, sigma.clone()]);
+    let seeded = from_checkpoint(&ctx, &sigma, &["$topic1"]);
+    let k = key_of(&ctx["$topic0"]);
+    // KNOWN BUG, pinned: full orders the checkpoint topic against the
+    // backdated one and keeps `$topic0`; the wrapper never sees `$topic0` as a
+    // candidate, so `$topic1` wins unconditionally.
+    assert_eq!(full.get(&k), Some(&"$topic0".to_owned()));
+    assert_eq!(seeded.get(&k), Some(&"$topic1".to_owned()));
+}
