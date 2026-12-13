@@ -42,6 +42,7 @@ mod test_critique;
 mod test_hashing;
 mod test_integer_keys;
 mod test_lib;
+mod test_partial_join_contract;
 mod test_pathologies;
 mod test_reconcile_algebraic;
 mod test_reconcile_e2e;
