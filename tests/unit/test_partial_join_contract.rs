@@ -513,6 +513,96 @@ fn heads_stale_rejoin_over_ban_misses() {
     ));
 }
 
+/// A hit needs only the suffix and the checkpoint state events. The cache
+/// bundle here omits every pre-checkpoint event not selected into `σ`, while
+/// full resolution runs over the complete prefix; both must agree.
+#[test]
+fn heads_hits_with_only_checkpoint_and_suffix_context() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let suffix_ids = ["$topic1"];
+    let mut pruned = rezzy::HashMap::new();
+    for id in sigma.values() {
+        pruned.insert(id.clone(), ctx[id].clone());
+    }
+    for id in suffix_ids {
+        pruned.insert(id.to_owned(), ctx[id].clone());
+    }
+    assert!(
+        !pruned.contains_key("$bob_join"),
+        "the test must actually prune pre-checkpoint auth"
+    );
+
+    let deltas = [delta(&ctx, &suffix_ids), Map::new()];
+    let full = full_of(
+        &ctx,
+        &[
+            map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic1"]].concat()),
+            sigma.clone(),
+        ],
+    );
+
+    match heads_call(&pruned, &sigma, &deltas, &["$topic0"], &suffix_ids) {
+        CheckpointResolution::Hit(s) => assert_eq!(s, full),
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
+}
+
+/// The cache treats the checkpoint state as a common prefix: it does not walk
+/// the auth closure of an unconflicted checkpoint event. `$hidden` cites an
+/// event that is absent from the cache bundle; the hit still matches full
+/// resolution run with that event present.
+#[test]
+fn heads_does_not_traverse_unconflicted_checkpoint_auth() {
+    let mut events = base_events();
+    let hidden = evs(
+        "$hidden",
+        "m.room.name",
+        "",
+        ALICE,
+        &["$topic0"],
+        &["$create", "$alice_join", "$pl", "$hidden_auth"],
+        70,
+        json!({"name": "n"}),
+    );
+    events.push(hidden);
+    let ctx = ctx_of(events);
+    let anchor = evs(
+        "$hidden_auth",
+        "m.room.topic",
+        "anchor",
+        ALICE,
+        &["$create"],
+        &["$create", "$alice_join", "$pl"],
+        69,
+        json!({"topic": "anchor"}),
+    );
+    let mut full_ctx = ctx.clone();
+    full_ctx.insert(anchor.event_id.clone(), anchor);
+
+    let sigma_ids = ["$bob_ban", "$topic0", "$hidden"];
+    let sigma = map_of(&ctx, &[&SHARED[..], &sigma_ids].concat());
+    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let full = full_of(
+        &full_ctx,
+        &[
+            map_of(
+                &full_ctx,
+                &[&SHARED[..], &["$bob_ban", "$topic1", "$hidden"]].concat(),
+            ),
+            map_of(&full_ctx, &[&SHARED[..], &sigma_ids].concat()),
+        ],
+    );
+
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]) {
+        CheckpointResolution::Hit(s) => {
+            assert_eq!(s, full);
+            assert_eq!(s.get(&key_of(&ctx["$hidden"])), Some(&"$hidden".to_owned()));
+        }
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
+}
+
 /// A suffix event citing an event that is not in the context is a miss, not a
 /// silently different answer.
 #[test]
@@ -615,4 +705,146 @@ fn heads_all_replace_with_rejected_events_drops_key() {
         }
         CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
     }
+}
+
+/// Deterministic differential fuzzing for the branch-local cache boundary.
+///
+/// Each seed selects a small DAG shape: safe concurrent topic edits (including
+/// backdated and asymmetric heads), a stale auth edge, a missing auth event, a
+/// predecessor bypass, or a contested checkpoint auth key. Only `Hit` results
+/// are compared with full resolution; every `Miss` is counted by reason.
+#[test]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::items_after_statements,
+    clippy::too_many_lines
+)]
+fn checkpoint_heads_deterministic_differential_fuzz() {
+    use std::collections::BTreeMap;
+
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut hits = 0;
+    const CASES: usize = 600;
+
+    for seed in 0..CASES {
+        let mut ctx = dag().ctx;
+        let state = map_of(&ctx, &["$create", "$join", "$pl", "$topic0"]);
+        let mut deltas = Vec::new();
+        let mut suffix = Vec::new();
+        let mut full_heads = Vec::new();
+        let heads = 2 + (seed % 3);
+        let mode = seed % 6;
+
+        for head in 0..heads {
+            let id = format!("$fuzz_{seed}_{head}");
+            let mut event = evs(
+                &id,
+                "m.room.topic",
+                "",
+                ALICE,
+                &["$topic0"],
+                &["$create", "$join", "$pl"],
+                // Deliberately include timestamps before the checkpoint.
+                u64::try_from((seed * 17 + head * 31) % 41).unwrap(),
+                json!({"topic": format!("value-{seed}-{head}")}),
+            );
+            if mode == 2 && head == 0 {
+                // Existing event, but not the checkpoint-selected member event.
+                let old = evs(
+                    "$old_join",
+                    "m.room.member",
+                    ALICE,
+                    ALICE,
+                    &["$create"],
+                    &["$create"],
+                    0,
+                    json!({"membership": "join"}),
+                );
+                ctx.insert("$old_join".to_owned(), old);
+                event.auth_events.push("$old_join".to_owned());
+            } else if mode == 3 && head == 0 {
+                event.auth_events.push("$missing_auth".to_owned());
+            } else if mode == 4 && head == 0 {
+                event.prev_events = vec!["$outside_frontier".to_owned()];
+            }
+            ctx.insert(id.clone(), event.clone());
+            suffix.push(id.clone());
+            let mut delta_map = Map::new();
+            delta_map.insert(key_of(&event), id.clone());
+            deltas.push(delta_map);
+
+            let mut full_head = state.clone();
+            full_head.insert(key_of(&event), id);
+            full_heads.push(full_head);
+        }
+
+        if mode == 5 {
+            // One head changes the checkpoint membership key while another
+            // retains it; the auth checkpoint key must conservatively miss.
+            let id = format!("$fuzz_member_{seed}");
+            let event = evs(
+                &id,
+                "m.room.member",
+                ALICE,
+                ALICE,
+                &["$topic0"],
+                &["$create", "$join", "$pl"],
+                u64::try_from(seed).unwrap(),
+                json!({"membership": "join"}),
+            );
+            ctx.insert(id.clone(), event.clone());
+            suffix.push(id.clone());
+            let mut delta_map = Map::new();
+            delta_map.insert(key_of(&event), id.clone());
+            for (key, value) in delta_map {
+                deltas[0].insert(key, value);
+            }
+            full_heads[0].insert(key_of(&event), id);
+        }
+
+        let result = heads_call(
+            &ctx,
+            &state,
+            &deltas,
+            &["$topic0"],
+            &suffix.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        match result {
+            CheckpointResolution::Hit(cached) => {
+                hits += 1;
+                let full = full_of(&ctx, &full_heads);
+                assert_eq!(
+                    cached, full,
+                    "cache/full mismatch for seed {seed}, mode {mode}"
+                );
+                *counts.entry("Hit").or_default() += 1;
+            }
+            CheckpointResolution::Miss(reason) => {
+                let category = match reason {
+                    CacheMissReason::MissingAuthEvent(_) => "MissingAuthEvent",
+                    CacheMissReason::StalePreCheckpointAuth(_) => "StalePreCheckpointAuth",
+                    CacheMissReason::ContestedCheckpointAuthKey(_) => "ContestedCheckpointAuthKey",
+                    CacheMissReason::AuthCrossesContestedKey(_) => "AuthCrossesContestedKey",
+                    CacheMissReason::AsymmetricCheckpointAuthLeak(_) => {
+                        "AsymmetricCheckpointAuthLeak"
+                    }
+                    CacheMissReason::MainlineBelowCheckpoint(_) => "MainlineBelowCheckpoint",
+                    CacheMissReason::HeadNotDominated(_) => "HeadNotDominated",
+                    CacheMissReason::NoHeads => "NoHeads",
+                };
+                *counts.entry(category).or_default() += 1;
+            }
+        }
+    }
+
+    // Modes 0/1 are positive-hit shapes and 2–5 are deliberate misses.
+    assert!(hits >= CASES / 3, "unexpectedly low hit rate: {counts:?}");
+    assert!(counts.contains_key("MissingAuthEvent"), "{counts:?}");
+    assert!(counts.contains_key("StalePreCheckpointAuth"), "{counts:?}");
+    assert!(counts.contains_key("HeadNotDominated"), "{counts:?}");
+    assert!(
+        counts.contains_key("ContestedCheckpointAuthKey"),
+        "{counts:?}"
+    );
+    eprintln!("checkpoint differential fuzz: {counts:?} / {CASES} cases");
 }

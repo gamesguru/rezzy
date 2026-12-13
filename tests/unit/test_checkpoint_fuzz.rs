@@ -475,6 +475,31 @@ fn full_of(c: &Case) -> Map {
         rezzy::resolve_state_maps_with(rules, &heads, &c.ctx, StateResVersion::V2_1))
 }
 
+/// Full resolution, or a sentinel map when the generated context makes it
+/// panic (a missing prefix event). Used only for comparing hits.
+fn full_or_marker(c: &Case) -> Map {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| full_of(c))).unwrap_or_else(|_| {
+        let mut m = Map::new();
+        m.insert(
+            (EventType::from("PANIC"), String::new()),
+            "full-panicked".into(),
+        );
+        m
+    })
+}
+
+/// The same case with only the checkpoint state and the suffix retained: no
+/// pre-checkpoint event outside `σ` is available to the cache.
+fn pruned_ctx(c: &Case) -> Ctx {
+    let mut out = Ctx::default();
+    for id in c.sigma.values().chain(c.suffix.iter()) {
+        if let Some(e) = c.ctx.get(id) {
+            out.insert(id.clone(), e.clone());
+        }
+    }
+    out
+}
+
 #[test]
 fn checkpoint_heads_hits_equal_full_resolution() {
     let n: u64 = std::env::var("CHECKPOINT_FUZZ_N")
@@ -482,6 +507,7 @@ fn checkpoint_heads_hits_equal_full_resolution() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(5000);
     let (mut hits, mut misses) = (0u64, 0u64);
+    let mut pruned_hits = 0u64;
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut bad: Vec<String> = Vec::new();
     for seed in 1..=n {
@@ -494,18 +520,31 @@ fn checkpoint_heads_hits_equal_full_resolution() {
             &c.ctx,
             StateResVersion::V2_1,
         );
+        // The same lookup against a bundle with every pre-checkpoint event
+        // outside the checkpoint state removed. A hit must still match full
+        // resolution over the complete prefix.
+        let pruned = pruned_ctx(&c);
+        let pruned_res = rezzy::resolve_from_checkpoint_heads(
+            &c.sigma,
+            &c.deltas,
+            &c.frontier,
+            &c.suffix,
+            &pruned,
+            StateResVersion::V2_1,
+        );
+        if let CheckpointResolution::Hit(got) = &pruned_res {
+            pruned_hits += 1;
+            let want = full_or_marker(&c);
+            if *got != want {
+                bad.push(format!(
+                    "seed {seed}: pruned-context hit != full\n  got  {got:?}\n  want {want:?}"
+                ));
+            }
+        }
         match res {
             CheckpointResolution::Hit(got) => {
                 hits += 1;
-                let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| full_of(&c)))
-                    .unwrap_or_else(|_| {
-                        let mut m = Map::new();
-                        m.insert(
-                            (EventType::from("PANIC"), String::new()),
-                            "full-panicked".into(),
-                        );
-                        m
-                    });
+                let want = full_or_marker(&c);
                 if got != want && bad.len() < 5 {
                     let mut dump =
                         format!("seed {seed}: hit != full\n  got  {got:?}\n  want {want:?}\n");
@@ -538,7 +577,7 @@ fn checkpoint_heads_hits_equal_full_resolution() {
         }
     }
     eprintln!(
-        "checkpoint fuzz: n={n} hits={hits} ({:.1}%) misses={misses}",
+        "checkpoint fuzz: n={n} hits={hits} ({:.1}%) pruned_hits={pruned_hits} misses={misses}",
         100.0 * hits as f64 / n as f64
     );
     for (k, v) in &reasons {
@@ -546,4 +585,5 @@ fn checkpoint_heads_hits_equal_full_resolution() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(hits > 0, "cache never hit: soundness is vacuous");
+    assert!(pruned_hits > 0, "pruned-context cache never hit");
 }
