@@ -174,3 +174,73 @@ fn whole_snapshot_seed_shadows_contested_keys() {
         Some(&"$topic0".to_owned())
     );
 }
+
+/// The checkpoint entry point keeps the resolver's key-disjointness contract:
+/// contested snapshot keys are left to the suffix, so the checkpoint base can
+/// no longer shadow the suffix winner.
+#[test]
+fn resolve_from_checkpoint_strips_contested_keys() {
+    let d = dag();
+    let f = full(&d);
+    let checkpoint = crate::utils_extra::build_unconflicted_state_from_ids(
+        &d.ctx,
+        &["$create", "$join", "$pl", "$topic0"],
+    );
+    let suffix: rezzy::HashMap<String, LeanEvent> = ["$topic1", "$topic2"]
+        .into_iter()
+        .map(|id| (id.to_owned(), d.ctx[id].clone()))
+        .collect();
+    let s = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+    rezzy::resolve_from_checkpoint_rules(
+        rules,
+        &checkpoint,
+        &suffix,
+        &d.ctx,
+        StateResVersion::V2_1,
+        &mut rezzy::HashMap::new(),
+        &String::new(),
+    ));
+    assert_eq!(f, s);
+    assert_eq!(
+        s.get(&key_of(&d.ctx["$topic1"])),
+        Some(&"$topic2".to_owned())
+    );
+}
+
+/// If every suffix candidate for a contested key is rejected, the checkpoint
+/// value survives instead of the key disappearing from resolved state.
+#[test]
+fn resolve_from_checkpoint_restores_rejected_contested_keys() {
+    let d = dag();
+    let mut bad = make_event(
+        "$topic_bad",
+        "m.room.topic",
+        Some(""),
+        "@mallory:example.com",
+        json!({"topic": "bad"}),
+    );
+    bad.origin_server_ts = 30;
+    bad.prev_events = vec!["$topic0".to_owned()];
+    bad.auth_events = vec!["$create".to_owned(), "$join".to_owned(), "$pl".to_owned()];
+    let mut ctx = d.ctx.clone();
+    ctx.insert("$topic_bad".to_owned(), bad.clone());
+
+    let checkpoint = crate::utils_extra::build_unconflicted_state_from_ids(
+        &ctx,
+        &["$create", "$join", "$pl", "$topic0"],
+    );
+    let mut suffix: rezzy::HashMap<String, LeanEvent> = rezzy::HashMap::new();
+    suffix.insert("$topic_bad".to_owned(), bad);
+
+    let s = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+    rezzy::resolve_from_checkpoint_rules(
+        rules,
+        &checkpoint,
+        &suffix,
+        &ctx,
+        StateResVersion::V2_1,
+        &mut rezzy::HashMap::new(),
+        &String::new(),
+    ));
+    assert_eq!(s.get(&key_of(&ctx["$topic0"])), Some(&"$topic0".to_owned()));
+}

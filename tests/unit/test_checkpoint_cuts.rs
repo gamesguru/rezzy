@@ -685,4 +685,28 @@ fn three_tier_losing_branch_with_complete_auth_context_smoke_probe() {
 
     assert_eq!(full.get(&power_key), Some(&"$suffix_bob".to_owned()));
     assert_eq!(seeded.get(&power_key), Some(&"$suffix_bob".to_owned()));
+
+    // Pruned row: bound the seeded auth context at the checkpoint (drop the
+    // losing grant, which only the stale-citation suffix references).
+    let pruned_context: rezzy::HashMap<String, LeanEvent> = event_context
+        .iter()
+        .filter(|(id, _)| *id != "$pl_grant")
+        .map(|(id, ev)| (id.clone(), ev.clone()))
+        .collect();
+    let pruned = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_from_checkpoint_rules(
+            rules,
+            &checkpoint_state,
+            &conflicted,
+            &pruned_context,
+            StateResVersion::V2_1,
+            &mut rezzy::HashMap::new(),
+            &String::new(),
+        )
+    );
+    // Removing the losing grant from the seeded auth context does not create
+    // a divergence for this DAG either: the stale-citation suffix loses its
+    // auth context and `$suffix_bob` still wins both paths. Pruning changes
+    // which suffix events are admissible, not the resolved winner here.
+    assert_eq!(pruned.get(&power_key), Some(&"$suffix_bob".to_owned()));
 }

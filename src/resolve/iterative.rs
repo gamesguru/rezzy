@@ -585,9 +585,13 @@ pub fn route_power_events<
 /// # Parameters
 ///
 /// - `unconflicted_state`: State entries that all forks agree on, keyed by
-///   `(event_type, state_key) -> event_id`. For **partial joins**, pass the
-///   trusted state snapshot from the join response — this serves as the
-///   checkpoint base. See _Checkpoint / Partial-Join_ below.
+///   `(event_type, state_key) -> event_id`. Its keys must be disjoint from
+///   state keys represented in `conflicted_events`: final resolution restores
+///   every value in this map, so a checkpoint value left here can shadow a
+///   suffix winner for the same key. For checkpoint-seeded resolution, use
+///   [`resolve_from_checkpoint`](super::checkpoint::resolve_from_checkpoint),
+///   which derives the base and restores checkpoint values when all suffix
+///   candidates for a key are rejected.
 /// - `conflicted_events`: Events that differ across forks. These will be
 ///   sorted, auth-checked, and selectively applied.
 /// - `auth_context`: The full set of events reachable via `auth_events`
@@ -605,23 +609,18 @@ pub fn route_power_events<
 ///
 /// # Checkpoint / Partial-Join
 ///
-/// For partial joins (federated rooms where a server doesn't have full
-/// history), pass the trusted state snapshot as `unconflicted_state`:
+/// This low-level function does not derive checkpoint-seeded state inputs.
+/// A checkpoint snapshot cannot generally be passed directly as
+/// `unconflicted_state`: when a suffix event updates a key already in the
+/// snapshot, the low-level resolver restores the checkpoint's value at the
+/// final merge and shadows the suffix result. Use
+/// [`resolve_from_checkpoint`](super::checkpoint::resolve_from_checkpoint)
+/// when resolving suffix events from a trusted snapshot. That entry point
+/// removes snapshot keys touched by the suffix from the unconflicted base and
+/// restores their checkpoint values only if no suffix candidate is accepted.
 ///
-/// ```rust,no_run
-/// # use rezzy::{resolve_iterative_sort, IterativeInputs, LeanEvent, StateResVersion, HashMap};
-/// # use rezzy::basespec::event_types::EventType;
-/// # use rezzy::SharedState;
-/// // State snapshot from /send_join response
-/// let checkpoint: SharedState<String, String> = /* ... */
-/// # SharedState::new();
-/// let new_events: HashMap<String, LeanEvent> = /* events since join */
-/// # HashMap::new();
-/// let auth_ctx: HashMap<String, LeanEvent> = /* auth chain for new_events */
-/// # HashMap::new();
-///
-/// let resolved = resolve_iterative_sort(IterativeInputs::new(&checkpoint, &new_events, &auth_ctx, StateResVersion::V2, &mut std::collections::HashMap::new(), &String::new()));
-/// ```
+/// The checkpoint entry point is a state-seeding helper; it does not establish
+/// that checkpointed resolution is equivalent to resolving the complete DAG.
 ///
 /// # Auth Chain Safety
 ///
