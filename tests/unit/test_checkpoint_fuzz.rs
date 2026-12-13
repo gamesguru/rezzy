@@ -1,0 +1,549 @@
+//! Differential fuzzer for `resolve_from_checkpoint_heads`.
+//!
+//! Property: whenever the cache returns `Hit(s)`, `s` equals full v2.1
+//! resolution of the per-head full states `σ ⊕ Δ_i`. `Miss` is always allowed.
+//! The run also reports the hit rate and the breakdown of miss reasons, which
+//! decides whether the cache is worth shipping (a cache that never hits is
+//! vacuously sound).
+//!
+//! Deterministic (xorshift, fixed seeds). Set `CHECKPOINT_FUZZ_N` to run more.
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::assigning_clones,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::explicit_iter_loop,
+    clippy::format_push_string,
+    clippy::too_many_lines
+)]
+
+use crate::test_lib::make_event;
+use rezzy::basespec::event_types::EventType;
+use rezzy::*;
+use std::collections::BTreeMap;
+
+const ALICE: &str = "@alice:example.com";
+const BOB: &str = "@bob:example.com";
+const CAROL: &str = "@carol:example.com";
+
+type Map = rezzy::PersistentOrdMap<(EventType, String), String>;
+type Ctx = rezzy::HashMap<String, LeanEvent>;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn chance(&mut self, pct: u64) -> bool {
+        self.next() % 100 < pct
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[self.below(v.len())]
+    }
+}
+
+fn key_of(e: &LeanEvent) -> (EventType, String) {
+    (
+        EventType::from(e.event_type.as_str()),
+        e.state_key.clone().unwrap_or_default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk(
+    id: &str,
+    ty: &str,
+    key: &str,
+    sender: &str,
+    prev: &[String],
+    auth: &[String],
+    ts: u64,
+    content: rezzy::JsonValue,
+) -> LeanEvent {
+    let mut e = make_event(id, ty, Some(key), sender, content);
+    e.origin_server_ts = ts;
+    e.power_level = if sender == ALICE { 100 } else { 0 };
+    e.prev_events = prev.to_vec();
+    e.auth_events = auth.to_vec();
+    e
+}
+
+fn s(x: &str) -> String {
+    x.to_owned()
+}
+
+struct Case {
+    ctx: Ctx,
+    sigma: Map,
+    frontier: Vec<String>,
+    suffix: Vec<String>,
+    deltas: Vec<Map>,
+}
+
+fn gen(seed: u64) -> Case {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut evs: Vec<LeanEvent> = Vec::new();
+    let bob_pl = if r.chance(30) { 50 } else { 0 };
+    let invite_only = r.chance(40);
+
+    // ---- prefix P (linear) ----
+    evs.push(mk(
+        "$create",
+        "m.room.create",
+        "",
+        ALICE,
+        &[],
+        &[],
+        1,
+        json!({"creator": "@alice:example.com", "room_version": "10"}),
+    ));
+    evs.push(mk(
+        "$aj",
+        "m.room.member",
+        ALICE,
+        ALICE,
+        &[s("$create")],
+        &[s("$create")],
+        2,
+        json!({"membership": "join"}),
+    ));
+    let users = if bob_pl > 0 {
+        json!({"@alice:example.com": 100, "@bob:example.com": bob_pl})
+    } else {
+        json!({"@alice:example.com": 100})
+    };
+    evs.push(mk(
+        "$pl",
+        "m.room.power_levels",
+        "",
+        ALICE,
+        &[s("$aj")],
+        &[s("$create"), s("$aj")],
+        3,
+        json!({"users": users}),
+    ));
+    let jr0 = if invite_only { "invite" } else { "public" };
+    evs.push(mk(
+        "$jr",
+        "m.room.join_rules",
+        "",
+        ALICE,
+        &[s("$pl")],
+        &[s("$create"), s("$aj"), s("$pl")],
+        4,
+        json!({"join_rule": jr0}),
+    ));
+    let mut sigma_ids = vec![s("$create"), s("$aj"), s("$pl"), s("$jr")];
+    let mut last = s("$jr");
+    let mut ts = 5;
+    let mut bob_ev = None;
+    if invite_only {
+        evs.push(mk(
+            "$bob_inv",
+            "m.room.member",
+            BOB,
+            ALICE,
+            &[last.clone()],
+            &[s("$create"), s("$aj"), s("$pl"), s("$jr")],
+            ts,
+            json!({"membership": "invite"}),
+        ));
+        last = s("$bob_inv");
+        ts += 1;
+    }
+    // Bob's checkpoint-time membership: join / ban / leave / none.
+    match r.below(4) {
+        0 | 1 => {
+            let auth = if invite_only {
+                vec![s("$create"), s("$jr"), s("$pl"), s("$bob_inv")]
+            } else {
+                vec![s("$create"), s("$jr"), s("$pl")]
+            };
+            evs.push(mk(
+                "$bob_join",
+                "m.room.member",
+                BOB,
+                BOB,
+                &[last.clone()],
+                &auth,
+                ts,
+                json!({"membership": "join"}),
+            ));
+            last = s("$bob_join");
+            ts += 1;
+            bob_ev = Some(s("$bob_join"));
+            if r.chance(50) {
+                evs.push(mk(
+                    "$bob_ban",
+                    "m.room.member",
+                    BOB,
+                    ALICE,
+                    &[last.clone()],
+                    &[s("$create"), s("$aj"), s("$pl"), s("$bob_join")],
+                    ts,
+                    json!({"membership": "ban"}),
+                ));
+                last = s("$bob_ban");
+                bob_ev = Some(s("$bob_ban"));
+            }
+        }
+        2 => {
+            evs.push(mk(
+                "$bob_join",
+                "m.room.member",
+                BOB,
+                BOB,
+                &[last.clone()],
+                &[s("$create"), s("$jr"), s("$pl")],
+                ts,
+                json!({"membership": "join"}),
+            ));
+            evs.push(mk(
+                "$bob_leave",
+                "m.room.member",
+                BOB,
+                BOB,
+                &[s("$bob_join")],
+                &[s("$create"), s("$pl"), s("$bob_join")],
+                ts + 1,
+                json!({"membership": "leave"}),
+            ));
+            last = s("$bob_leave");
+            bob_ev = Some(s("$bob_leave"));
+        }
+        _ => {}
+    }
+    if let Some(b) = &bob_ev {
+        sigma_ids.push(b.clone());
+    }
+    if invite_only && bob_ev.is_none() {
+        sigma_ids.push(s("$bob_inv"));
+    }
+    let pl_auth = vec![s("$create"), s("$aj"), s("$pl")];
+    evs.push(mk(
+        "$topic0",
+        "m.room.topic",
+        "",
+        ALICE,
+        &[last.clone()],
+        &pl_auth,
+        50,
+        json!({"topic": "t0"}),
+    ));
+    sigma_ids.push(s("$topic0"));
+    let mut frontier = vec![s("$topic0")];
+    if r.chance(50) {
+        evs.push(mk(
+            "$name0",
+            "m.room.name",
+            "",
+            ALICE,
+            &[s("$topic0")],
+            &pl_auth,
+            51,
+            json!({"name": "n0"}),
+        ));
+        sigma_ids.push(s("$name0"));
+        frontier = vec![s("$name0")];
+    }
+    let prefix_ids: Vec<String> = evs.iter().map(|e| e.event_id.clone()).collect();
+
+    // ---- suffix X (branching) ----
+    let n = 1 + r.below(6);
+    let mut suffix: Vec<String> = Vec::new();
+    let mut suffix_pl: Vec<String> = Vec::new();
+    for i in 0..n {
+        let id = format!("$x{i}");
+        // prev: nonempty random subset of frontier ∪ earlier suffix events.
+        let mut pool: Vec<String> = frontier.clone();
+        pool.extend(suffix.iter().cloned());
+        let mut prev: Vec<String> = Vec::new();
+        for p in &pool {
+            if r.chance(35) {
+                prev.push(p.clone());
+            }
+        }
+        if prev.is_empty() {
+            prev.push(r.pick(&pool).clone());
+        }
+        // Rarely cite a prefix event that is not on the frontier (bypass).
+        if r.chance(4) {
+            prev.push(r.pick(&prefix_ids).clone());
+        }
+        let ets = 1 + r.below(100) as u64; // may be backdated before the cut
+        let kind = r.below(8);
+        // Fresh-ish auth, with random staleness / omission.
+        let mut auth = vec![s("$create")];
+        let mut pl_ref = s("$pl");
+        if !suffix_pl.is_empty() && r.chance(60) {
+            pl_ref = r.pick(&suffix_pl).clone();
+        }
+        auth.push(pl_ref);
+        let sender = if r.chance(70) { ALICE } else { BOB };
+        let sender_join = if sender == ALICE {
+            s("$aj")
+        } else if let Some(b) = &bob_ev {
+            if r.chance(50) {
+                b.clone()
+            } else {
+                s("$bob_join")
+            }
+        } else {
+            s("$bob_join")
+        };
+        if r.chance(85) {
+            auth.push(sender_join);
+        }
+        if r.chance(60) {
+            auth.push(s("$jr"));
+        }
+        // Drop a cited event now and then.
+        if r.chance(10) {
+            let k = r.below(auth.len());
+            auth.remove(k);
+        }
+        // Only keep citations that exist in the context (built below); stale
+        // ones that exist are the interesting ones. `$bob_join` may not exist.
+        let e = match kind {
+            0 | 1 => mk(
+                &id,
+                "m.room.topic",
+                "",
+                sender,
+                &prev,
+                &auth,
+                ets,
+                json!({"topic": format!("x{i}")}),
+            ),
+            2 => mk(
+                &id,
+                "m.room.name",
+                "",
+                sender,
+                &prev,
+                &auth,
+                ets,
+                json!({"name": format!("x{i}")}),
+            ),
+            3 => {
+                let m = *r.pick(&["join", "leave"]);
+                mk(
+                    &id,
+                    "m.room.member",
+                    BOB,
+                    BOB,
+                    &prev,
+                    &auth,
+                    ets,
+                    json!({"membership": m}),
+                )
+            }
+            4 => {
+                let m = *r.pick(&["ban", "leave", "invite"]);
+                mk(
+                    &id,
+                    "m.room.member",
+                    BOB,
+                    ALICE,
+                    &prev,
+                    &auth,
+                    ets,
+                    json!({"membership": m}),
+                )
+            }
+            5 => mk(
+                &id,
+                "m.room.member",
+                CAROL,
+                CAROL,
+                &prev,
+                &auth,
+                ets,
+                json!({"membership": "join"}),
+            ),
+            6 => {
+                let bp = *r.pick(&[0i64, 50, 100]);
+                suffix_pl.push(id.clone());
+                mk(
+                    &id,
+                    "m.room.power_levels",
+                    "",
+                    sender,
+                    &prev,
+                    &auth,
+                    ets,
+                    json!({"users": {"@alice:example.com": 100, "@bob:example.com": bp}}),
+                )
+            }
+            _ => {
+                let jr = *r.pick(&["public", "invite"]);
+                mk(
+                    &id,
+                    "m.room.join_rules",
+                    "",
+                    sender,
+                    &prev,
+                    &auth,
+                    ets,
+                    json!({"join_rule": jr}),
+                )
+            }
+        };
+        suffix.push(id);
+        evs.push(e);
+    }
+
+    // Drop citations of events that don't exist (e.g. $bob_join when Bob never joined)
+    // for most cases; keep a few so the missing-auth miss path is exercised.
+    let exists: std::collections::BTreeSet<String> =
+        evs.iter().map(|e| e.event_id.clone()).collect();
+    let suffix_set: std::collections::BTreeSet<String> = suffix.iter().cloned().collect();
+    for e in &mut evs {
+        // The prefix is assumed complete (the cache never walks it); only
+        // suffix events may carry dangling citations.
+        if !suffix_set.contains(&e.event_id) || r.chance(95) {
+            e.auth_events.retain(|a| exists.contains(a));
+        }
+    }
+    let ctx: Ctx = evs.into_iter().map(|e| (e.event_id.clone(), e)).collect();
+
+    // ---- σ and per-head deltas ----
+    let mut sigma = Map::new();
+    for id in &sigma_ids {
+        sigma.insert(key_of(&ctx[id]), id.clone());
+    }
+    let in_suffix: std::collections::BTreeSet<&String> = suffix.iter().collect();
+    let mut has_child = std::collections::BTreeSet::new();
+    for id in &suffix {
+        for p in &ctx[id].prev_events {
+            has_child.insert(p.clone());
+        }
+    }
+    let leaves: Vec<&String> = suffix.iter().filter(|i| !has_child.contains(*i)).collect();
+    let mut deltas: Vec<Map> = Vec::new();
+    for leaf in &leaves {
+        // Ancestors-or-self within the suffix, applied in index (topological) order.
+        let mut anc = std::collections::BTreeSet::new();
+        let mut stack = vec![(*leaf).clone()];
+        while let Some(x) = stack.pop() {
+            if !in_suffix.contains(&x) || !anc.insert(x.clone()) {
+                continue;
+            }
+            stack.extend(ctx[&x].prev_events.iter().cloned());
+        }
+        let mut d = Map::new();
+        for id in &suffix {
+            if anc.contains(id) {
+                d.insert(key_of(&ctx[id]), id.clone());
+            }
+        }
+        deltas.push(d);
+    }
+    // Sometimes a head that did not move at all (still the frontier).
+    if r.chance(30) {
+        deltas.push(Map::new());
+    }
+    Case {
+        ctx,
+        sigma,
+        frontier,
+        suffix,
+        deltas,
+    }
+}
+
+fn full_of(c: &Case) -> Map {
+    let heads: Vec<Map> = c
+        .deltas
+        .iter()
+        .map(|d| {
+            let mut m = c.sigma.clone();
+            for (k, v) in d.iter() {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        })
+        .collect();
+    rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_state_maps_with(rules, &heads, &c.ctx, StateResVersion::V2_1))
+}
+
+#[test]
+fn checkpoint_heads_hits_equal_full_resolution() {
+    let n: u64 = std::env::var("CHECKPOINT_FUZZ_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let (mut hits, mut misses) = (0u64, 0u64);
+    let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
+    let mut bad: Vec<String> = Vec::new();
+    for seed in 1..=n {
+        let c = gen(seed);
+        let res = rezzy::resolve_from_checkpoint_heads(
+            &c.sigma,
+            &c.deltas,
+            &c.frontier,
+            &c.suffix,
+            &c.ctx,
+            StateResVersion::V2_1,
+        );
+        match res {
+            CheckpointResolution::Hit(got) => {
+                hits += 1;
+                let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| full_of(&c)))
+                    .unwrap_or_else(|_| {
+                        let mut m = Map::new();
+                        m.insert(
+                            (EventType::from("PANIC"), String::new()),
+                            "full-panicked".into(),
+                        );
+                        m
+                    });
+                if got != want && bad.len() < 5 {
+                    let mut dump =
+                        format!("seed {seed}: hit != full\n  got  {got:?}\n  want {want:?}\n");
+                    for id in c.suffix.iter() {
+                        let e = &c.ctx[id];
+                        dump += &format!(
+                            "  {id} {} {:?} by {} ts {} prev {:?} auth {:?} {}\n",
+                            e.event_type,
+                            e.state_key,
+                            e.sender,
+                            e.origin_server_ts,
+                            e.prev_events,
+                            e.auth_events,
+                            e.content
+                        );
+                    }
+                    dump += &format!("  sigma {:?}\n  deltas {:?}\n", c.sigma, c.deltas);
+                    bad.push(dump);
+                }
+                if got != want {
+                    *reasons.entry("DIVERGENT_HIT".into()).or_default() += 1;
+                }
+            }
+            CheckpointResolution::Miss(m) => {
+                misses += 1;
+                let name = format!("{m:?}");
+                let name = name.split('(').next().unwrap_or("?").to_owned();
+                *reasons.entry(name).or_default() += 1;
+            }
+        }
+    }
+    eprintln!(
+        "checkpoint fuzz: n={n} hits={hits} ({:.1}%) misses={misses}",
+        100.0 * hits as f64 / n as f64
+    );
+    for (k, v) in &reasons {
+        eprintln!("  {k}: {v}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(hits > 0, "cache never hit: soundness is vacuous");
+}

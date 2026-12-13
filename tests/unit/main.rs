@@ -38,6 +38,7 @@ mod differential_harness;
 mod test_auth;
 mod test_bench_filters;
 mod test_checkpoint_cuts;
+mod test_checkpoint_fuzz;
 mod test_critique;
 mod test_hashing;
 mod test_integer_keys;

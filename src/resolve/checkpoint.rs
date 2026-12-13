@@ -306,6 +306,12 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
             if !suffix.contains(prev) && !frontier.contains(prev) {
                 return miss(M::HeadNotDominated(prev.clone()));
             }
+        }        // Fail closed on dangling citations even in unconflicted suffix
+        // events, which the chain walk below would never reach.
+        for a in &event.auth_events {
+            if !event_context.contains_key(a) {
+                return miss(M::MissingAuthEvent(a.clone()));
+            }
         }
     }
     for delta in head_deltas {
@@ -351,7 +357,11 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
             .get(id)
             .ok_or_else(|| M::MissingAuthEvent(id.clone()))?;
         let key = key_of(event);
-        if checkpoint_state.get(&key) != Some(id) {
+        // Superseded by a suffix event, even if every head agrees on the
+        // replacement (so the key is unconflicted): σ's value is stale.
+        if checkpoint_state.get(&key) != Some(id)
+            || (touched.contains(&key) && !conflicted_keys.contains(&key))
+        {
             return Err(M::StalePreCheckpointAuth(id.clone()));
         }
         Ok(!conflicted_keys.contains(&key))
