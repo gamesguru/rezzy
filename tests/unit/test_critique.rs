@@ -795,3 +795,130 @@ fn test_ip_closure_ratio() {
         }
     }
 }
+
+/// Minimal abstract witness for the Matrix-HQ `happynewyear` class of reset:
+/// a demoted admin attaches a ban to an old ancestor and backdates it. The
+/// held branch (demotion, Bob joined) resolves benignly; merging the backdated
+/// branch flips Bob's membership to `ban` and drops the power-levels key
+/// entirely. Class 1/2 shape: the reversion is authored on a concurrent
+/// branch, not by any event on the held branch.
+///
+/// See `RumaLean/Core/StateReset.lean` (`CausalRegressionReset`,
+/// `AuthCollapseReset`) and `docs/2026-12-13-state-root-commitments-and-late-branches.md`.
+#[test]
+fn test_anomaly_22_happynewyear_topological_backdating() {
+    let (events, map) = load_pathology_fixture("22_happynewyear_topological_backdating.jsonl");
+    assert_eq!(
+        get_heads(&events),
+        vec![
+            "$carol_msg".to_string(),
+            "$happynewyear_ban_bob".to_string()
+        ],
+        "the merge joins the held tip and the backdated ban"
+    );
+
+    let resolved = resolve_full(&events, StateResVersion::V2_1);
+    assert_eq!(
+        get_membership(&resolved, &map, "@bob:example.com"),
+        "ban",
+        "the backdated ban wins Bob's membership slot after the merge"
+    );
+    assert_eq!(
+        get_membership(&resolved, &map, "@alice:example.com"),
+        "join",
+        "Alice is unaffected by the backdated branch"
+    );
+    assert_eq!(
+        get_user_power_level(&resolved, &map, "@happynewyear:example.com"),
+        0,
+        "the demotion still applies to the demoted admin"
+    );
+    assert_eq!(
+        resolved.get(&("m.room.power_levels".to_string(), String::new())),
+        None,
+        "merging the backdated branch drops the power-levels key entirely"
+    );
+
+    // The held branch alone is benign: Bob is joined and the demotion resolves.
+    let held: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_id != "$happynewyear_ban_bob" && e.event_id != "$merge")
+        .cloned()
+        .collect();
+    let held_map = to_event_map(&held);
+    let held_resolved = resolve_full(&held, StateResVersion::V2_1);
+    assert_eq!(get_heads(&held), vec!["$carol_msg".to_string()]);
+    assert_eq!(
+        get_membership(&held_resolved, &held_map, "@bob:example.com"),
+        "join",
+        "without the backdated branch Bob is not banned"
+    );
+    assert_eq!(
+        held_resolved.get(&("m.room.power_levels".to_string(), String::new())),
+        Some(&"$demote_happy".to_string()),
+        "without the backdated branch the demotion is the resolved power-levels event"
+    );
+}
+
+/// Minimal abstract witness for a non-backfillable `m.room.redaction` whose
+/// `prev_event` (Bob's join) is missing. The visible merge is a dangling
+/// extremity: one head is the absent `$bob_join_dangling`, so resolving the
+/// visible DAG wipes Bob's membership while the other held keys survive. This
+/// is the `InputCorruptionReset` shape: deterministic resolution over a
+/// poisoned/absent fallback map, not a bug in the merge itself.
+///
+/// See `RumaLean/Core/MissingPrevOracle.lean`
+/// (`missing_prev_breaks_determinism`) and `RumaLean/Core/TipHiding.lean`
+/// (the dangling head is one extra tip the diff cannot walk past).
+#[test]
+fn test_anomaly_23_dangling_redaction_missing_prev() {
+    let (events, map) = load_pathology_fixture("23_dangling_redaction_missing_prev.jsonl");
+    let heads = get_heads(&events);
+    assert_eq!(
+        heads,
+        vec![
+            "$bob_join_dangling".to_string(),
+            "$dave_profile".to_string()
+        ],
+        "the redaction merge exposes one absent head and one held head"
+    );
+    assert!(
+        !map.contains_key("$bob_join_dangling"),
+        "the referenced prev_event is not backfillable in this view"
+    );
+
+    let resolved = resolve_full(&events, StateResVersion::V2_1);
+    assert_eq!(
+        get_membership(&resolved, &map, "@bob:example.com"),
+        "none",
+        "the missing parent removes Bob's membership from the visible state"
+    );
+    assert_eq!(
+        get_membership(&resolved, &map, "@alice:example.com"),
+        "join",
+        "keys held on the intact branch survive the gap"
+    );
+    assert_eq!(get_membership(&resolved, &map, "@dave:example.com"), "join");
+    assert_eq!(
+        resolved.get(&("m.room.topic".to_string(), String::new())),
+        Some(&"$topic".to_string()),
+        "the held branch's topic is still resolvable"
+    );
+
+    // Injecting the missing parent restores Bob's membership: the same visible
+    // events plus the withheld predecessor give a different state.
+    let mut completed = events.clone();
+    completed.push(
+        utils::parse_event_json(
+            r#"{"event_id":"$bob_join_dangling","type":"m.room.member","sender":"@bob:example.com","origin_server_ts":1004,"depth":4,"power_level":0,"content":{"membership":"join"},"prev_events":["$join_rules"],"auth_events":["$create","$join_rules","$pl_init"],"state_key":"@bob:example.com"}"#,
+        )
+        .expect("the withheld Bob join is valid JSON"),
+    );
+    let completed_map = to_event_map(&completed);
+    let completed_resolved = resolve_full(&completed, StateResVersion::V2_1);
+    assert_eq!(
+        get_membership(&completed_resolved, &completed_map, "@bob:example.com"),
+        "join",
+        "backfilling the missing prev restores Bob's join"
+    );
+}
