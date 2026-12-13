@@ -314,6 +314,25 @@ fn three_tier_checkpoint_reentry_with_explicit_power_fields() {
     assert_eq!(full.get(&power_key), Some(&"$suffix_bob".to_owned()));
     assert_eq!(seeded.get(&power_key), Some(&"$suffix_bob".to_owned()));
 
+    // Pinned behaviour of the deprecated flat `resolve_from_checkpoint_rules`:
+    // bounding the auth context at the checkpoint by dropping the losing grant
+    // (referenced only by the stale-citation suffix) does not change the winner.
+    let mut flat_pruned = context.clone();
+    flat_pruned.remove("$pl_grant");
+    #[allow(deprecated)]
+    let flat = rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_from_checkpoint_rules(
+            rules,
+            &checkpoint_state,
+            &conflicted,
+            &flat_pruned,
+            StateResVersion::V2_1,
+            &mut rezzy::HashMap::new(),
+            &String::new(),
+        )
+    );
+    assert_eq!(flat.get(&power_key), Some(&"$suffix_bob".to_owned()));
+
     // Pruned-context variants (measured). Dropping only the *losing*
     // pre-checkpoint power event changes nothing. Dropping the checkpoint's own
     // winning power event (`$pl_override`, cited by `$suffix_bob`) silently
