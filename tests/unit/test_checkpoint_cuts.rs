@@ -45,7 +45,7 @@ fn member(id: &str, user: &str, sender: &str, membership: &str) -> LeanEvent {
     )
 }
 
-fn power_levels(id: &str, users: rezzy::JsonValue) -> LeanEvent {
+fn power_levels(id: &str, users: &rezzy::JsonValue) -> LeanEvent {
     make_event(
         id,
         "m.room.power_levels",
@@ -71,11 +71,11 @@ fn probe_19c() -> Probe19c {
     let troll_join = member("$troll_join", TROLL, TROLL, "join");
     let grant = power_levels(
         "$pl_grant_priya",
-        json!({"@alice:example.com": 100, "@priya:example.com": 50}),
+        &json!({"@alice:example.com": 100, "@priya:example.com": 50}),
     );
     let demote = power_levels(
         "$pl_demote_priya",
-        json!({"@alice:example.com": 100, "@priya:example.com": 0}),
+        &json!({"@alice:example.com": 100, "@priya:example.com": 0}),
     );
 
     let mut event = member("$priya_bans_troll", TROLL, PRIYA, "ban");
@@ -150,11 +150,11 @@ fn stale_citation_authorized_under_both_is_not_caught_by_forward_extremity() {
     let alice_join = member("$alice_join", ALICE, ALICE, "join");
     let grant = power_levels(
         "$pl_grant",
-        json!({"@alice:example.com": 100, "@priya:example.com": 50}),
+        &json!({"@alice:example.com": 100, "@priya:example.com": 50}),
     );
     let winner = power_levels(
         "$pl_override",
-        json!({"@alice:example.com": 100, "@priya:example.com": 0}),
+        &json!({"@alice:example.com": 100, "@priya:example.com": 0}),
     );
 
     let mut event = make_event(
@@ -203,6 +203,7 @@ fn stale_citation_authorized_under_both_is_not_caught_by_forward_extremity() {
 /// values and timestamps, both paths select `$suffix_override`, so this DAG
 /// does not establish a compositionality counterexample.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn losing_precheckpoint_power_event_smoke_probe() {
     let mut create = create();
     create.depth = 1;
@@ -211,14 +212,14 @@ fn losing_precheckpoint_power_event_smoke_probe() {
     alice_join.prev_events = vec!["$create".into()];
     alice_join.auth_events = vec!["$create".into()];
 
-    let mut pl_init = power_levels("$pl_init", json!({"@alice:example.com": 100}));
+    let mut pl_init = power_levels("$pl_init", &json!({"@alice:example.com": 100}));
     pl_init.depth = 3;
     pl_init.prev_events = vec!["$alice_join".into()];
     pl_init.auth_events = vec!["$alice_join".into()];
 
     let mut grant = power_levels(
         "$pl_grant",
-        json!({"@alice:example.com": 100, "@bob:example.com": 50}),
+        &json!({"@alice:example.com": 100, "@bob:example.com": 50}),
     );
     grant.depth = 4;
     grant.prev_events = vec!["$pl_init".into()];
@@ -226,7 +227,7 @@ fn losing_precheckpoint_power_event_smoke_probe() {
 
     let mut override_event = power_levels(
         "$pl_override",
-        json!({"@alice:example.com": 100, "@bob:example.com": 0}),
+        &json!({"@alice:example.com": 100, "@bob:example.com": 0}),
     );
     override_event.depth = 4;
     override_event.prev_events = vec!["$pl_init".into()];
@@ -245,7 +246,7 @@ fn losing_precheckpoint_power_event_smoke_probe() {
 
     let mut suffix_grant = power_levels(
         "$suffix_grant",
-        json!({"@alice:example.com": 100, "@bob:example.com": 25}),
+        &json!({"@alice:example.com": 100, "@bob:example.com": 25}),
     );
     suffix_grant.depth = 6;
     suffix_grant.prev_events = vec!["$checkpoint_merge".into()];
@@ -253,7 +254,7 @@ fn losing_precheckpoint_power_event_smoke_probe() {
 
     let mut suffix_override = power_levels(
         "$suffix_override",
-        json!({"@alice:example.com": 100, "@bob:example.com": 10}),
+        &json!({"@alice:example.com": 100, "@bob:example.com": 10}),
     );
     suffix_override.depth = 6;
     suffix_override.prev_events = vec!["$checkpoint_merge".into()];
@@ -418,6 +419,7 @@ fn losing_precheckpoint_power_event_smoke_probe() {
 /// remain available to the seeded sort too. This checks the concrete behavior
 /// rather than assuming that a checkpoint call drops those ordering inputs.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn three_tier_losing_branch_with_complete_auth_context_smoke_probe() {
     const CAROL: &str = "@carol:example.com";
     const BOB: &str = "@bob:example.com";

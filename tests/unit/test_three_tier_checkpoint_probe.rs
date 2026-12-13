@@ -11,6 +11,7 @@ const ALICE: &str = "@alice:example.com";
 const CAROL: &str = "@carol:example.com";
 const BOB: &str = "@bob:example.com";
 
+#[allow(clippy::too_many_arguments)]
 fn event(
     id: &str,
     event_type: &str,
@@ -50,6 +51,7 @@ fn key_of(event: &LeanEvent) -> (rezzy::basespec::event_types::EventType, String
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn three_tier_checkpoint_reentry_with_explicit_power_fields() {
     let events = [
         event(

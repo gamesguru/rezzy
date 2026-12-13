@@ -96,11 +96,14 @@ fn resolve_full_leaves(events: &[LeanEvent], version: StateResVersion) -> StateM
     let mut occurrences: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
     for map in &state_maps {
         for (key, id) in map {
-            *occurrences
+            let count = occurrences
                 .entry(key.clone())
                 .or_default()
                 .entry(id.clone())
-                .or_insert(0) += 1;
+                .or_insert(0);
+            *count = count
+                .checked_add(1)
+                .expect("state occurrence count overflowed");
         }
     }
 
@@ -179,6 +182,7 @@ fn resolve_full_leaves(events: &[LeanEvent], version: StateResVersion) -> StateM
 
 /// Resolve the suffix from the checkpoint state `sigma`, deriving the suffix
 /// unconflicted/conflicted sets the same way full resolution does.
+#[allow(clippy::too_many_lines)]
 fn resolve_from_checkpoint(events: &[LeanEvent], cut: &str) -> StateMap {
     let events_map = to_event_map(events);
 
@@ -263,11 +267,14 @@ fn resolve_from_checkpoint(events: &[LeanEvent], cut: &str) -> StateMap {
     let mut occurrences: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
     for state in &head_states {
         for (key, id) in state {
-            *occurrences
+            let count = occurrences
                 .entry(key.clone())
                 .or_default()
                 .entry(id.clone())
-                .or_insert(0) += 1;
+                .or_insert(0);
+            *count = count
+                .checked_add(1)
+                .expect("state occurrence count overflowed");
         }
     }
 
