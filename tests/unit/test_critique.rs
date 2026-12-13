@@ -985,17 +985,3 @@ fn test_anomaly_24_join_rules_kahn_inversion() {
         Some("invite")
     );
 }
-
-#[test]
-fn scratch22() {
-    let (events, map) = load_pathology_fixture("22_happynewyear_topological_backdating.jsonl");
-    let r = resolve_full(&events, StateResVersion::V2_1);
-    eprintln!(
-        "22 PL={:?} happyPL={} bob={} alice={} heads={:?}",
-        r.get(&("m.room.power_levels".into(), String::new())),
-        get_user_power_level(&r, &map, "@happynewyear:example.com"),
-        get_membership(&r, &map, "@bob:example.com"),
-        get_membership(&r, &map, "@alice:example.com"),
-        get_heads(&events)
-    );
-}
