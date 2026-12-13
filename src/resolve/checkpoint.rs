@@ -263,7 +263,8 @@ fn key_of<Id, C>(event: &LeanEvent<Id, C>) -> (EventType, alloc::string::String)
 /// subgraph or mainline ordering:
 ///
 /// * **H1** every suffix event's predecessors are in the suffix or the
-///   checkpoint `frontier`, and every delta value is a suffix event;
+///   checkpoint `frontier`, and every `Some` delta value is a suffix event
+///   (a `None` delta marks a key the head dropped);
 /// * **H2** walking `auth_events` from each head's conflicted events, every
 ///   edge leaving the suffix lands on a checkpoint event that is unconflicted
 ///   (so its whole auth cone cancels out of the difference); a checkpoint
@@ -271,6 +272,13 @@ fn key_of<Id, C>(event: &LeanEvent<Id, C>) -> (EventType, alloc::string::String)
 /// * **H3** no auth-typed checkpoint event is itself contested;
 /// * **H4** every non-power conflicted event orders by a power-levels event in
 ///   the suffix or the checkpoint's own.
+///
+/// Each `head_deltas[i]` maps keys to `Option<Id>`: an absent map entry means
+/// the head retained the checkpoint value, `Some(Some(id))` means it selected
+/// a suffix event, and `Some(None)` means the key was dropped by an
+/// intermediate suffix merge. Thus a dropped checkpoint key participates as
+/// `None` when the per-head state maps are partitioned, rather than being
+/// silently restored from `σ`.
 ///
 /// `event_context` must contain the checkpoint state events, the suffix events,
 /// and every event those suffix events cite. It does not need the auth closure
@@ -288,7 +296,7 @@ fn key_of<Id, C>(event: &LeanEvent<Id, C>) -> (EventType, alloc::string::String)
 pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S: BuildHasher>(
     rules: R,
     checkpoint_state: &SharedState<alloc::string::String>,
-    head_deltas: &[SharedState<alloc::string::String>],
+    head_deltas: &[SharedState<Option<alloc::string::String>>],
     frontier: &[alloc::string::String],
     suffix_ids: &[alloc::string::String],
     event_context: &HashMap<alloc::string::String, LeanEvent<alloc::string::String, C>, S>,
@@ -322,7 +330,7 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         }
     }
     for delta in head_deltas {
-        for id in delta.values() {
+        for id in delta.values().flatten() {
             if !suffix.contains(id) {
                 return miss(M::HeadNotDominated(id.clone()));
             }
@@ -351,11 +359,10 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
 
     // Partition exactly like full resolution: a key is conflicted unless every
     // head holds the same value (an untouched head holds the checkpoint's).
-    let head_value = |i: usize, key: &(EventType, Id)| {
-        head_deltas[i]
-            .get(key)
-            .or_else(|| checkpoint_state.get(key))
-            .cloned()
+    let head_value = |i: usize, key: &(EventType, Id)| match head_deltas[i].get(key) {
+        Some(Some(id)) => Some(id.clone()),
+        Some(None) => None,
+        None => checkpoint_state.get(key).cloned(),
     };
     let mut touched: FastSet<(EventType, Id)> = FastSet::default();
     for delta in head_deltas {
@@ -486,8 +493,15 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         .iter()
         .map(|delta| {
             let mut state = checkpoint_state.clone();
-            for (key, id) in delta {
-                state.insert(key.clone(), id.clone());
+            for (key, value) in delta {
+                match value {
+                    Some(id) => {
+                        state.insert(key.clone(), id.clone());
+                    }
+                    None => {
+                        state.remove(key);
+                    }
+                }
             }
             state
         })
@@ -594,7 +608,7 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
 #[allow(clippy::implicit_hasher)]
 pub fn resolve_from_checkpoint_heads<C: EventContent + Clone, S: BuildHasher>(
     checkpoint_state: &SharedState<alloc::string::String>,
-    head_deltas: &[SharedState<alloc::string::String>],
+    head_deltas: &[SharedState<Option<alloc::string::String>>],
     frontier: &[alloc::string::String],
     suffix_ids: &[alloc::string::String],
     event_context: &HashMap<alloc::string::String, LeanEvent<alloc::string::String, C>, S>,

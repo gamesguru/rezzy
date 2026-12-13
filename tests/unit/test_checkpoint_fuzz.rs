@@ -28,6 +28,7 @@ const BOB: &str = "@bob:example.com";
 const CAROL: &str = "@carol:example.com";
 
 type Map = rezzy::PersistentOrdMap<(EventType, String), String>;
+type Delta = rezzy::PersistentOrdMap<(EventType, String), Option<String>>;
 type Ctx = rezzy::HashMap<String, LeanEvent>;
 
 struct Rng(u64);
@@ -84,7 +85,7 @@ struct Case {
     sigma: Map,
     frontier: Vec<String>,
     suffix: Vec<String>,
-    deltas: Vec<Map>,
+    deltas: Vec<Delta>,
     member_chain: bool,
 }
 
@@ -526,7 +527,7 @@ fn gen(seed: u64) -> Case {
         }
     }
     let leaves: Vec<&String> = suffix.iter().filter(|i| !has_child.contains(*i)).collect();
-    let mut deltas: Vec<Map> = Vec::new();
+    let mut deltas: Vec<Delta> = Vec::new();
     for leaf in &leaves {
         // Ancestors-or-self within the suffix, applied in index (topological) order.
         let mut anc = std::collections::BTreeSet::new();
@@ -537,17 +538,32 @@ fn gen(seed: u64) -> Case {
             }
             stack.extend(ctx[&x].prev_events.iter().cloned());
         }
-        let mut d = Map::new();
+        let mut d = Delta::new();
         for id in &suffix {
             if anc.contains(id) {
-                d.insert(key_of(&ctx[id]), id.clone());
+                d.insert(key_of(&ctx[id]), Some(id.clone()));
+            }
+        }
+        // A head can also lose a checkpoint key in an intermediate suffix
+        // merge. Dropping a non-auth key is representable as `None`; the full
+        // path applies the same removal.
+        let droppable: Vec<String> = sigma_ids
+            .iter()
+            .filter(|id| matches!(ctx[*id].event_type.as_str(), "m.room.topic" | "m.room.name"))
+            .cloned()
+            .collect();
+        if !droppable.is_empty() && r.chance(20) {
+            let victim = r.pick(&droppable).clone();
+            let key = key_of(&ctx[&victim]);
+            if !d.contains_key(&key) {
+                d.insert(key, None);
             }
         }
         deltas.push(d);
     }
     // Sometimes a head that did not move at all (still the frontier).
     if r.chance(30) {
-        deltas.push(Map::new());
+        deltas.push(Delta::new());
     }
     Case {
         ctx,
@@ -566,7 +582,14 @@ fn full_of(c: &Case) -> Map {
         .map(|d| {
             let mut m = c.sigma.clone();
             for (k, v) in d.iter() {
-                m.insert(k.clone(), v.clone());
+                match v {
+                    Some(id) => {
+                        m.insert(k.clone(), id.clone());
+                    }
+                    None => {
+                        m.remove(k);
+                    }
+                }
             }
             m
         })

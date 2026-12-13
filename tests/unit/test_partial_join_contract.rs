@@ -271,6 +271,8 @@ fn evs(
 }
 
 type Map = rezzy::PersistentOrdMap<(rezzy::basespec::event_types::EventType, String), String>;
+type Delta =
+    rezzy::PersistentOrdMap<(rezzy::basespec::event_types::EventType, String), Option<String>>;
 
 fn map_of(ctx: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> Map {
     let mut m = rezzy::PersistentOrdMap::new();
@@ -452,14 +454,24 @@ fn ids(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn delta(ctx: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> Map {
-    map_of(ctx, ids)
+fn delta(ctx: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> Delta {
+    let mut m = Delta::new();
+    for id in ids {
+        m.insert(key_of(&ctx[*id]), Some((*id).to_owned()));
+    }
+    m
+}
+
+fn drop_delta(ctx: &rezzy::HashMap<String, LeanEvent>, id: &str) -> Delta {
+    let mut m = Delta::new();
+    m.insert(key_of(&ctx[id]), None);
+    m
 }
 
 fn heads_call(
     ctx: &rezzy::HashMap<String, LeanEvent>,
     sigma: &Map,
-    deltas: &[Map],
+    deltas: &[Delta],
     frontier: &[&str],
     suffix: &[&str],
 ) -> CheckpointResolution<String> {
@@ -483,7 +495,7 @@ fn sigma_of(ctx: &rezzy::HashMap<String, LeanEvent>) -> Map {
 fn heads_asymmetric_backdated_topic_hits_and_matches_full() {
     let ctx = ctx_of(base_events());
     let sigma = sigma_of(&ctx);
-    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let deltas = [delta(&ctx, &["$topic1"]), Delta::new()];
     let full = full_of(
         &ctx,
         &[
@@ -497,13 +509,45 @@ fn heads_asymmetric_backdated_topic_hits_and_matches_full() {
     }
 }
 
+/// An intermediate head can have dropped the checkpoint key before the
+/// current merge. The explicit `None` delta must keep `$topic0` out of that
+/// head's state, so the cache does not compare `$topic1` against a value that
+/// full resolution no longer sees.
+#[test]
+fn heads_explicitly_dropped_checkpoint_key_matches_full() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let key = key_of(&ctx["$topic0"]);
+
+    let mut dropped_delta = Delta::new();
+    dropped_delta.insert(key.clone(), None);
+    let updated_delta = delta(&ctx, &["$topic1"]);
+
+    let mut dropped_head = sigma.clone();
+    dropped_head.remove(&key);
+    let updated_head = map_of(&ctx, &[&SHARED[..], &["$bob_ban", "$topic1"]].concat());
+    let full = full_of(&ctx, &[dropped_head, updated_head]);
+
+    assert_eq!(full.get(&key), Some(&"$topic1".to_owned()));
+    match heads_call(
+        &ctx,
+        &sigma,
+        &[dropped_delta, updated_delta],
+        &["$topic0"],
+        &["$topic1"],
+    ) {
+        CheckpointResolution::Hit(cached) => assert_eq!(cached, full),
+        CheckpointResolution::Miss(reason) => panic!("expected hit, got {reason:?}"),
+    }
+}
+
 /// The stale rejoin over a checkpoint ban must miss (and full resolution keeps
 /// the ban), so a caller falling back gets the right answer.
 #[test]
 fn heads_stale_rejoin_over_ban_misses() {
     let ctx = ctx_of(base_events());
     let sigma = sigma_of(&ctx);
-    let deltas = [delta(&ctx, &["$bob_rejoin"]), Map::new()];
+    let deltas = [delta(&ctx, &["$bob_rejoin"]), Delta::new()];
     assert!(matches!(
         heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$bob_rejoin"]),
         CheckpointResolution::Miss(
@@ -533,7 +577,7 @@ fn heads_hits_with_only_checkpoint_and_suffix_context() {
         "the test must actually prune pre-checkpoint auth"
     );
 
-    let deltas = [delta(&ctx, &suffix_ids), Map::new()];
+    let deltas = [delta(&ctx, &suffix_ids), Delta::new()];
     let full = full_of(
         &ctx,
         &[
@@ -582,7 +626,7 @@ fn heads_does_not_traverse_unconflicted_checkpoint_auth() {
 
     let sigma_ids = ["$bob_ban", "$topic0", "$hidden"];
     let sigma = map_of(&ctx, &[&SHARED[..], &sigma_ids].concat());
-    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let deltas = [delta(&ctx, &["$topic1"]), Delta::new()];
     let full = full_of(
         &full_ctx,
         &[
@@ -672,7 +716,7 @@ fn heads_prefix_pl_churn_behind_asymmetric_topic_misses() {
     ];
     let ctx = ctx_of(events);
     let sigma = map_of(&ctx, &["$create", "$aj", "$pl_new", "$topic0"]);
-    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let deltas = [delta(&ctx, &["$topic1"]), Delta::new()];
     let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]);
     assert!(
         matches!(
@@ -764,7 +808,7 @@ fn heads_prefix_member_churn_behind_asymmetric_topic_misses() {
     ];
     let ctx = ctx_of(events);
     let sigma = map_of(&ctx, &["$create", "$aj3", "$pl", "$topic0"]);
-    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let deltas = [delta(&ctx, &["$topic1"]), Delta::new()];
     let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic1"]);
     assert!(
         matches!(
@@ -868,11 +912,11 @@ fn heads_suffix_cannot_cite_contested_checkpoint_event() {
     let mut ctx = ctx;
     ctx.insert(bad.event_id.clone(), bad.clone());
     let mut delta1 = delta(&ctx, &["$topic1"]);
-    delta1.insert(key_of(&bad), bad.event_id.clone());
+    delta1.insert(key_of(&bad), Some(bad.event_id.clone()));
     let r = heads_call(
         &ctx,
         &sigma,
-        &[delta1, Map::new()],
+        &[delta1, Delta::new()],
         &["$topic0"],
         &["$topic1", "$topic_bad"],
     );
@@ -897,7 +941,7 @@ fn heads_missing_cited_auth_misses() {
     let ctx = ctx_of(events);
     let sigma = sigma_of(&ctx);
     // $bob_join is gone from the context, but σ still maps Bob's key to the ban.
-    let deltas = [delta(&ctx, &["$bob_rejoin"]), Map::new()];
+    let deltas = [delta(&ctx, &["$bob_rejoin"]), Delta::new()];
     let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$bob_rejoin"]);
     assert!(matches!(r, CheckpointResolution::Miss(_)), "{r:?}");
 }
@@ -907,7 +951,7 @@ fn heads_missing_cited_auth_misses() {
 fn heads_bypassing_predecessor_misses() {
     let ctx = ctx_of(base_events());
     let sigma = sigma_of(&ctx);
-    let deltas = [delta(&ctx, &["$topic1"]), Map::new()];
+    let deltas = [delta(&ctx, &["$topic1"]), Delta::new()];
     // Declare a frontier that does not contain $topic1's predecessor.
     let r = heads_call(&ctx, &sigma, &deltas, &["$pl"], &["$topic1"]);
     assert!(matches!(
@@ -1054,8 +1098,8 @@ fn checkpoint_heads_deterministic_differential_fuzz() {
             }
             ctx.insert(id.clone(), event.clone());
             suffix.push(id.clone());
-            let mut delta_map = Map::new();
-            delta_map.insert(key_of(&event), id.clone());
+            let mut delta_map = Delta::new();
+            delta_map.insert(key_of(&event), Some(id.clone()));
             deltas.push(delta_map);
 
             let mut full_head = state.clone();
@@ -1079,8 +1123,8 @@ fn checkpoint_heads_deterministic_differential_fuzz() {
             );
             ctx.insert(id.clone(), event.clone());
             suffix.push(id.clone());
-            let mut delta_map = Map::new();
-            delta_map.insert(key_of(&event), id.clone());
+            let mut delta_map = Delta::new();
+            delta_map.insert(key_of(&event), Some(id.clone()));
             for (key, value) in delta_map {
                 deltas[0].insert(key, value);
             }
@@ -1356,7 +1400,7 @@ fn heads_pruned_context_without_create_misses() {
     let r = heads_call(
         &ctx,
         &sigma,
-        &[delta(&ctx, &["$topic1"]), Map::new()],
+        &[delta(&ctx, &["$topic1"]), Delta::new()],
         &["$topic0"],
         &["$topic1"],
     );
@@ -1376,7 +1420,7 @@ fn heads_pruned_context_without_checkpoint_pl_misses() {
     let r = heads_call(
         &ctx,
         &sigma,
-        &[delta(&ctx, &["$topic1"]), Map::new()],
+        &[delta(&ctx, &["$topic1"]), Delta::new()],
         &["$topic0"],
         &["$topic1"],
     );
@@ -1451,6 +1495,55 @@ fn heads_unconflicted_suffix_pl_below_checkpoint_misses() {
         }
         other => panic!("expected MainlineBelowCheckpoint miss, got {other:?}"),
     }
+}
+
+/// A head can lose a checkpoint key between `σ` and its head state. That is a
+/// real conflict (`None` vs `σ(k)`), not an untouched key, and the cache must
+/// resolve it exactly as full v2.1 does.
+#[test]
+fn heads_dropped_checkpoint_key_matches_full() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [drop_delta(&ctx, "$topic0"), Delta::new()];
+    let mut full0 = sigma.clone();
+    full0.remove(&key_of(&ctx["$topic0"]));
+    let full = full_of(&ctx, &[full0, sigma.clone()]);
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &[]) {
+        CheckpointResolution::Hit(state) => assert_eq!(state, full),
+        CheckpointResolution::Miss(reason) => panic!("expected hit, got {reason:?}"),
+    }
+}
+
+/// When every head dropped the key, the checkpoint value must not reappear.
+#[test]
+fn heads_all_drop_checkpoint_key_drops_it() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [drop_delta(&ctx, "$topic0"), drop_delta(&ctx, "$topic0")];
+    let mut full_head = sigma.clone();
+    full_head.remove(&key_of(&ctx["$topic0"]));
+    let full = full_of(&ctx, &[full_head.clone(), full_head]);
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &[]) {
+        CheckpointResolution::Hit(state) => {
+            assert_eq!(state, full);
+            assert!(!state.contains_key(&key_of(&ctx["$topic0"])));
+        }
+        CheckpointResolution::Miss(reason) => panic!("expected hit, got {reason:?}"),
+    }
+}
+
+/// Dropping an auth-typed checkpoint key is contested, so H3 must miss rather
+/// than let the checkpoint value decide the key.
+#[test]
+fn heads_dropped_auth_checkpoint_key_misses() {
+    let ctx = ctx_of(base_events());
+    let sigma = sigma_of(&ctx);
+    let deltas = [drop_delta(&ctx, "$pl"), Delta::new()];
+    let r = heads_call(&ctx, &sigma, &deltas, &["$topic0"], &[]);
+    assert!(
+        matches!(&r, CheckpointResolution::Miss(CacheMissReason::ContestedCheckpointAuthKey(id)) if id == "$pl"),
+        "{r:?}"
+    );
 }
 
 /// Unconflicted suffix state is shared auth prefix too. `$bob_name` is held by
@@ -1558,10 +1651,14 @@ fn heads_unconflicted_suffix_auth_closure_is_common_prefix() {
     let mut h0 = sigma.clone();
     let mut h1 = sigma.clone();
     for (k, v) in &d0 {
-        h0.insert(k.clone(), v.clone());
+        if let Some(id) = v {
+            h0.insert(k.clone(), id.clone());
+        }
     }
     for (k, v) in &d1 {
-        h1.insert(k.clone(), v.clone());
+        if let Some(id) = v {
+            h1.insert(k.clone(), id.clone());
+        }
     }
     let full = full_of(&ctx, &[h0, h1]);
     let r = heads_call(
