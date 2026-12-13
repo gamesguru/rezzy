@@ -85,6 +85,7 @@ struct Case {
     frontier: Vec<String>,
     suffix: Vec<String>,
     deltas: Vec<Map>,
+    member_chain: bool,
 }
 
 fn gen(seed: u64) -> Case {
@@ -283,30 +284,52 @@ fn gen(seed: u64) -> Case {
     let prefix_ids: Vec<String> = evs.iter().map(|e| e.event_id.clone()).collect();
 
     // ---- suffix X (branching) ----
-    let n = 1 + r.below(6);
+    // Force a multi-step member chain in some public rooms. `$x1` (the name
+    // event) is shared by both eventual heads while the membership key
+    // diverges, exercising the auth closure of unconflicted suffix state.
+    let member_chain = !invite_only && bob_ev.is_none() && r.chance(20);
+    let n = if member_chain {
+        5 + r.below(2)
+    } else {
+        1 + r.below(6)
+    };
     let mut suffix: Vec<String> = Vec::new();
     let mut suffix_pl: Vec<String> = Vec::new();
     let mut suffix_members: Vec<String> = Vec::new();
+    let mut last_bob_member: Option<String> = None;
     for i in 0..n {
         let id = format!("$x{i}");
         // prev: nonempty random subset of frontier ∪ earlier suffix events.
         let mut pool: Vec<String> = frontier.clone();
         pool.extend(suffix.iter().cloned());
         let mut prev: Vec<String> = Vec::new();
-        for p in &pool {
-            if r.chance(35) {
-                prev.push(p.clone());
+        if member_chain && i < 5 {
+            prev = match i {
+                0 | 3 => frontier.clone(),
+                1 => vec![s("$x0")],
+                2 => vec![s("$x1")],
+                _ => vec![s("$x1"), s("$x3")],
+            };
+        } else {
+            for p in &pool {
+                if r.chance(35) {
+                    prev.push(p.clone());
+                }
+            }
+            if prev.is_empty() {
+                prev.push(r.pick(&pool).clone());
+            }
+            // Rarely cite a prefix event that is not on the frontier (bypass).
+            if r.chance(4) {
+                prev.push(r.pick(&prefix_ids).clone());
             }
         }
-        if prev.is_empty() {
-            prev.push(r.pick(&pool).clone());
-        }
-        // Rarely cite a prefix event that is not on the frontier (bypass).
-        if r.chance(4) {
-            prev.push(r.pick(&prefix_ids).clone());
-        }
         let ets = 1 + r.below(100) as u64; // may be backdated before the cut
-        let kind = r.below(8);
+        let kind = if member_chain && i < 5 {
+            [3, 2, 4, 4, 4][i]
+        } else {
+            r.below(8)
+        };
         // Fresh-ish auth, with random staleness / omission.
         let mut auth = vec![s("$create")];
         let mut pl_ref = s("$pl");
@@ -314,7 +337,14 @@ fn gen(seed: u64) -> Case {
             pl_ref = r.pick(&suffix_pl).clone();
         }
         auth.push(pl_ref);
-        let sender = if r.chance(70) { ALICE } else { BOB };
+        let random_sender = if r.chance(70) { ALICE } else { BOB };
+        let sender = if member_chain && i < 2 {
+            BOB
+        } else if member_chain && i < 5 {
+            ALICE
+        } else {
+            random_sender
+        };
         let sender_join = if sender == ALICE {
             s("$aj")
         } else if let Some(b) = &bob_ev {
@@ -339,8 +369,25 @@ fn gen(seed: u64) -> Case {
         if !suffix_members.is_empty() && r.chance(30) {
             auth.push(r.pick(&suffix_members).clone());
         }
+        // Chain Bob's transitions (join -> kick/ban -> unban): each cites the
+        // previous one, as a real client would, so the shared auth closure runs
+        // through a multi-step member history.
+        if (kind == 3 || kind == 4) && r.chance(60) {
+            if let Some(prev_m) = &last_bob_member {
+                auth.push(prev_m.clone());
+            }
+        }
+        if member_chain && i < 5 {
+            auth = match i {
+                0 => vec![s("$create"), s("$jr"), s("$pl")],
+                1 => vec![s("$create"), s("$x0"), s("$pl")],
+                2 => vec![s("$create"), s("$aj"), s("$x0"), s("$pl")],
+                3 => vec![s("$create"), s("$aj"), s("$pl")],
+                _ => vec![s("$create"), s("$aj"), s("$x3"), s("$pl")],
+            };
+        }
         // Drop a cited event now and then.
-        if r.chance(10) {
+        if !member_chain && r.chance(10) {
             let k = r.below(auth.len());
             auth.remove(k);
         }
@@ -368,8 +415,13 @@ fn gen(seed: u64) -> Case {
                 json!({"name": format!("x{i}")}),
             ),
             3 => {
-                let m = *r.pick(&["join", "leave"]);
+                let m = if member_chain && i == 0 {
+                    "join"
+                } else {
+                    *r.pick(&["join", "leave"])
+                };
                 suffix_members.push(id.clone());
+                last_bob_member = Some(id.clone());
                 mk(
                     &id,
                     "m.room.member",
@@ -382,8 +434,15 @@ fn gen(seed: u64) -> Case {
                 )
             }
             4 => {
-                let m = *r.pick(&["ban", "leave", "invite"]);
+                let m = if member_chain && i == 3 {
+                    "ban"
+                } else if member_chain && (i == 2 || i == 4) {
+                    "leave"
+                } else {
+                    *r.pick(&["ban", "leave", "invite"])
+                };
                 suffix_members.push(id.clone());
+                last_bob_member = Some(id.clone());
                 mk(
                     &id,
                     "m.room.member",
@@ -496,6 +555,7 @@ fn gen(seed: u64) -> Case {
         frontier,
         suffix,
         deltas,
+        member_chain,
     }
 }
 
@@ -548,10 +608,12 @@ fn checkpoint_heads_hits_equal_full_resolution() {
         .unwrap_or(5000);
     let (mut hits, mut misses) = (0u64, 0u64);
     let mut pruned_hits = 0u64;
+    let mut member_chain_cases = 0u64;
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut bad: Vec<String> = Vec::new();
     for seed in 1..=n {
         let c = gen(seed);
+        member_chain_cases += u64::from(c.member_chain);
         let res = rezzy::resolve_from_checkpoint_heads(
             &c.sigma,
             &c.deltas,
@@ -617,7 +679,7 @@ fn checkpoint_heads_hits_equal_full_resolution() {
         }
     }
     eprintln!(
-        "checkpoint fuzz: n={n} hits={hits} ({:.1}%) pruned_hits={pruned_hits} misses={misses}",
+        "checkpoint fuzz: n={n} hits={hits} ({:.1}%) pruned_hits={pruned_hits} misses={misses} member_chains={member_chain_cases}",
         100.0 * hits as f64 / n as f64
     );
     for (k, v) in &reasons {
@@ -626,4 +688,8 @@ fn checkpoint_heads_hits_equal_full_resolution() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(hits > 0, "cache never hit: soundness is vacuous");
     assert!(pruned_hits > 0, "pruned-context cache never hit");
+    assert!(
+        member_chain_cases > 0,
+        "member-chain branch was not generated"
+    );
 }

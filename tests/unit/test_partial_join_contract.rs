@@ -1239,6 +1239,112 @@ fn heads_indirect_pl_via_unconflicted_auth_keeps_mainline_order() {
     }
 }
 
+/// A power-levels event shared by every head that cites a superseded one would
+/// send the bounded mainline walk below `σ`'s floor into `P \ σ`. H2 already
+/// rejects any suffix citation of a stale checkpoint event, so this misses
+/// before the `U_X` closure or the mainline is reached.
+#[test]
+fn heads_unconflicted_suffix_pl_citing_stale_pl_misses() {
+    let ctx = ctx_of(vec![
+        evs(
+            "$create",
+            "m.room.create",
+            "",
+            ALICE,
+            &[],
+            &[],
+            1,
+            json!({"creator": ALICE, "room_version": "10"}),
+        ),
+        evs(
+            "$aj",
+            "m.room.member",
+            ALICE,
+            ALICE,
+            &["$create"],
+            &["$create"],
+            2,
+            json!({"membership": "join"}),
+        ),
+        evs(
+            "$pl_old",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj"],
+            3,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$pl_new",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$aj"],
+            &["$create", "$aj", "$pl_old"],
+            4,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic0",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_new"],
+            &["$create", "$aj", "$pl_new"],
+            5,
+            json!({"topic": "base"}),
+        ),
+        evs(
+            "$pl_suf",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$aj", "$pl_old"],
+            6,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_suf"],
+            &["$create", "$aj", "$pl_suf"],
+            7,
+            json!({"topic": "one"}),
+        ),
+        evs(
+            "$topic2",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_suf"],
+            &["$create", "$aj", "$pl_suf"],
+            8,
+            json!({"topic": "two"}),
+        ),
+    ]);
+    let sigma = map_of(&ctx, &["$create", "$aj", "$pl_new", "$topic0"]);
+    let deltas = [
+        delta(&ctx, &["$pl_suf", "$topic1"]),
+        delta(&ctx, &["$pl_suf", "$topic2"]),
+    ];
+    let r = heads_call(
+        &ctx,
+        &sigma,
+        &deltas,
+        &["$topic0"],
+        &["$pl_suf", "$topic1", "$topic2"],
+    );
+    assert!(
+        matches!(&r, CheckpointResolution::Miss(CacheMissReason::StalePreCheckpointAuth(id)) if id == "$pl_old"),
+        "{r:?}"
+    );
+}
+
 /// Room v12 events need not cite `m.room.create`, so a pruned context can drop
 /// it without any auth edge noticing. That would silently disable the v12
 /// creator's infinite power, so the wrapper must miss instead.
@@ -1278,6 +1384,73 @@ fn heads_pruned_context_without_checkpoint_pl_misses() {
         matches!(&r, CheckpointResolution::Miss(CacheMissReason::MissingAuthEvent(id)) if id == "$pl"),
         "{r:?}"
     );
+}
+
+/// A unanimous suffix PL event is in `U_X`, but it cannot establish the
+/// checkpoint mainline floor when its own PL auth edge points behind `σ`.
+#[test]
+fn heads_unconflicted_suffix_pl_below_checkpoint_misses() {
+    let mut events = base_events();
+    events.extend([
+        evs(
+            "$pl_old",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$alice_join"],
+            &["$create", "$alice_join"],
+            2,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$pl_suffix",
+            "m.room.power_levels",
+            "",
+            ALICE,
+            &["$topic0"],
+            &["$create", "$alice_join", "$pl_old"],
+            8,
+            json!({"users": {"@alice:example.com": 100}}),
+        ),
+        evs(
+            "$topic1",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_suffix"],
+            &["$create", "$alice_join"],
+            10,
+            json!({"topic": "one"}),
+        ),
+        evs(
+            "$topic2",
+            "m.room.topic",
+            "",
+            ALICE,
+            &["$pl_suffix"],
+            &["$create", "$alice_join"],
+            20,
+            json!({"topic": "two"}),
+        ),
+    ]);
+    let ctx = ctx_of(events);
+    let sigma = sigma_of(&ctx);
+    let deltas = [
+        delta(&ctx, &["$pl_suffix", "$topic1"]),
+        delta(&ctx, &["$pl_suffix", "$topic2"]),
+    ];
+    match heads_call(
+        &ctx,
+        &sigma,
+        &deltas,
+        &["$topic0"],
+        &["$pl_suffix", "$topic1", "$topic2"],
+    ) {
+        CheckpointResolution::Miss(CacheMissReason::MainlineBelowCheckpoint(id)) => {
+            assert_eq!(id, "$pl_old");
+        }
+        other => panic!("expected MainlineBelowCheckpoint miss, got {other:?}"),
+    }
 }
 
 /// Unconflicted suffix state is shared auth prefix too. `$bob_name` is held by

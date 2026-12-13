@@ -539,6 +539,13 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
                 let Some(cited) = event_context.get(a) else {
                     return miss(M::MissingAuthEvent(a.clone()));
                 };
+                // A unanimous suffix power-level event may itself point
+                // behind the checkpoint. It is in the shared auth closure,
+                // but it cannot establish the mainline floor: the cached
+                // mainline walk would continue through this edge into P \ σ.
+                if cited.event_type == POWER_LEVELS && sigma_pl.as_ref() != Some(a) {
+                    return miss(M::MainlineBelowCheckpoint(a.clone()));
+                }
                 if conflicted_keys.contains(&key_of(cited)) {
                     return miss(M::AuthCrossesContestedKey(a.clone()));
                 }
