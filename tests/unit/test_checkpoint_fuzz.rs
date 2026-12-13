@@ -527,6 +527,24 @@ fn gen(seed: u64) -> Case {
         }
     }
     let leaves: Vec<&String> = suffix.iter().filter(|i| !has_child.contains(*i)).collect();
+    // Occasionally make every head drop the same auth checkpoint key, which
+    // exercises the unanimous-drop path against full resolution.
+    let auth_droppable: Vec<String> = sigma_ids
+        .iter()
+        .filter(|id| {
+            matches!(
+                ctx[*id].event_type.as_str(),
+                "m.room.member" | "m.room.power_levels" | "m.room.join_rules"
+            )
+        })
+        .cloned()
+        .collect();
+    let all_drop_key: Option<(EventType, String)> = if !auth_droppable.is_empty() && r.chance(10) {
+        let victim = r.pick(&auth_droppable).clone();
+        Some(key_of(&ctx[&victim]))
+    } else {
+        None
+    };
     let mut deltas: Vec<Delta> = Vec::new();
     for leaf in &leaves {
         // Ancestors-or-self within the suffix, applied in index (topological) order.
@@ -545,11 +563,22 @@ fn gen(seed: u64) -> Case {
             }
         }
         // A head can also lose a checkpoint key in an intermediate suffix
-        // merge. Dropping a non-auth key is representable as `None`; the full
-        // path applies the same removal.
+        // merge. `None` represents the drop and the full path applies the same
+        // removal. Auth keys are droppable too: a drop on one head makes the key
+        // contested (H3), and a drop on every head must still not resurrect
+        // `σ(k)` through a stale citation.
         let droppable: Vec<String> = sigma_ids
             .iter()
-            .filter(|id| matches!(ctx[*id].event_type.as_str(), "m.room.topic" | "m.room.name"))
+            .filter(|id| {
+                matches!(
+                    ctx[*id].event_type.as_str(),
+                    "m.room.topic"
+                        | "m.room.name"
+                        | "m.room.member"
+                        | "m.room.power_levels"
+                        | "m.room.join_rules"
+                )
+            })
             .cloned()
             .collect();
         if !droppable.is_empty() && r.chance(20) {
@@ -559,11 +588,20 @@ fn gen(seed: u64) -> Case {
                 d.insert(key, None);
             }
         }
+        if let Some(key) = &all_drop_key {
+            if !d.contains_key(key) {
+                d.insert(key.clone(), None);
+            }
+        }
         deltas.push(d);
     }
     // Sometimes a head that did not move at all (still the frontier).
     if r.chance(30) {
-        deltas.push(Delta::new());
+        let mut empty = Delta::new();
+        if let Some(key) = &all_drop_key {
+            empty.insert(key.clone(), None);
+        }
+        deltas.push(empty);
     }
     Case {
         ctx,
