@@ -326,6 +326,7 @@ where
         resolved,
         auth_context,
         &mut FastMap::default(),
+        None,
         empty_key,
         version,
     )
@@ -337,10 +338,16 @@ where
 /// Subsequent calls sharing the same cache skip BFS entirely for events
 /// already resolved, turning the mainline walk from `O(M × B)` (M = mainline
 /// length, B = auth chain breadth) to `O(M)` on cache hits.
+///
+/// `floor` is an optional checkpoint event at which the walk terminates. When
+/// the walk reaches it, the event is included in the mainline and its own auth
+/// chain is not followed, so checkpoint-cached resolution never walks into
+/// pre-checkpoint power-level history.
 pub(crate) fn build_mainline_with_cache_with_rules<R: Rules, Id, C, E, K>(
     resolved: &SharedState<Id, K>,
     auth_context: &impl EventProvider<Id, C, E>,
     pl_parent_cache: &mut FastMap<Id, Option<Id>>,
+    floor: Option<&Id>,
     empty_key: &K,
     _version: StateResVersion,
 ) -> Vec<Id>
@@ -364,6 +371,12 @@ where
             break; // Cycle detected in the power-levels mainline!
         }
         mainline.push(eid.clone());
+
+        // The checkpoint floor is the last mainline event: do not follow its
+        // auth chain into history the cache is not allowed to read.
+        if floor == Some(&eid) {
+            break;
+        }
 
         // Check cache first
         if let Some(cached) = pl_parent_cache.get(&eid) {
@@ -592,6 +605,7 @@ pub fn mainline_sort_with_rules<R, E>(
 mod tests {
     use super::*;
     use crate::basespec::rezzy_types::LeanEvent;
+    use alloc::borrow::ToOwned;
     use alloc::{string::String, vec::Vec};
 
     fn pl_event(event_id: &str) -> LeanEvent<String> {
@@ -650,6 +664,77 @@ mod tests {
                 StateResVersion::V2,
             ),
             MAX_POWER_LEVEL_RUST
+        );
+    }
+
+    #[test]
+    fn kahn_sort_uses_v12_creator_infinite_power() {
+        let create = LeanEvent::<String> {
+            event_id: "$create".into(),
+            event_type: crate::basespec::event_types::M_ROOM_CREATE.into(),
+            sender: "@creator:example.org".into(),
+            content: crate::json::json!({
+                "creator": "@creator:example.org",
+                "room_version": "12"
+            }),
+            ..Default::default()
+        };
+        // Both events otherwise have the same fallback sort-time power level;
+        // the lexical tie-break would put $a_other first. V12 creator power
+        // must make the creator event sort first even when the caller's
+        // resolver family is V2.1.
+        let creator_pl = LeanEvent::<String> {
+            event_id: "$z_creator".into(),
+            event_type: M_ROOM_POWER_LEVELS.into(),
+            sender: "@creator:example.org".into(),
+            origin_server_ts: 10,
+            ..Default::default()
+        };
+        let other_pl = LeanEvent::<String> {
+            event_id: "$a_other".into(),
+            event_type: M_ROOM_POWER_LEVELS.into(),
+            sender: "@other:example.org".into(),
+            origin_server_ts: 10,
+            ..Default::default()
+        };
+        let events: HashMap<String, LeanEvent<String>> = [
+            (creator_pl.event_id.clone(), creator_pl.clone()),
+            (other_pl.event_id.clone(), other_pl.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let context: HashMap<String, LeanEvent<String>> = [
+            (create.event_id.clone(), create.clone()),
+            (creator_pl.event_id.clone(), creator_pl),
+            (other_pl.event_id.clone(), other_pl),
+        ]
+        .into_iter()
+        .collect();
+
+        let sorted = KahnSortInputs::new(
+            &events,
+            &context,
+            Some(&create),
+            StateResVersion::V2_1,
+            &mut HashMap::new(),
+        )
+        .sort_with_rules::<Stable>();
+        assert_eq!(
+            sorted,
+            alloc::vec!["$z_creator".to_owned(), "$a_other".to_owned()]
+        );
+
+        let without_create = KahnSortInputs::new(
+            &events,
+            &context,
+            None,
+            StateResVersion::V2_1,
+            &mut HashMap::new(),
+        )
+        .sort_with_rules::<Stable>();
+        assert_eq!(
+            without_create,
+            alloc::vec!["$a_other".to_owned(), "$z_creator".to_owned()]
         );
     }
 
@@ -976,6 +1061,7 @@ mod tests {
                 &resolved,
                 &ctx,
                 cache,
+                None,
                 &String::new(),
                 StateResVersion::V2,
             )
@@ -987,6 +1073,56 @@ mod tests {
         // Second call: hits cache immediately for PL2 → skips BFS
         let ml2 = run(&mut cache);
         assert_eq!(ml2, ml1, "cached mainline must match original");
+    }
+
+    /// A checkpoint floor terminates the mainline walk: the floor event is the
+    /// last element and its own power-level auth chain is not traversed, even
+    /// when those pre-checkpoint events are present in the context.
+    #[test]
+    fn test_build_mainline_stops_at_checkpoint_floor() {
+        let pl0 = LeanEvent::<String> {
+            event_id: "PL0".into(),
+            event_type: "m.room.power_levels".into(),
+            auth_events: alloc::vec![],
+            ..Default::default()
+        };
+        let pl1 = LeanEvent::<String> {
+            event_id: "PL1".into(),
+            event_type: "m.room.power_levels".into(),
+            auth_events: alloc::vec!["PL0".into()],
+            ..Default::default()
+        };
+        let pl2 = LeanEvent::<String> {
+            event_id: "PL2".into(),
+            event_type: "m.room.power_levels".into(),
+            auth_events: alloc::vec!["PL1".into()],
+            ..Default::default()
+        };
+
+        let mut ctx = HashMap::new();
+        ctx.insert("PL0".into(), pl0);
+        ctx.insert("PL1".into(), pl1);
+        ctx.insert("PL2".into(), pl2);
+
+        let mut resolved = SharedState::new();
+        resolved.insert(("m.room.power_levels".into(), String::new()), "PL2".into());
+
+        let mut cache: FastMap<String, Option<String>> = FastMap::default();
+        let floor = "PL1".to_owned();
+        let mainline =
+            build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
+                &resolved,
+                &ctx,
+                &mut cache,
+                Some(&floor),
+                &String::new(),
+                StateResVersion::V2,
+            );
+        assert_eq!(mainline, alloc::vec!["PL2", "PL1"]);
+        assert!(
+            !cache.contains_key("PL1"),
+            "the floor's auth chain must not be walked"
+        );
     }
 
     #[test]

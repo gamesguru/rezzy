@@ -735,6 +735,9 @@ pub(crate) struct ResolveCaches<'a, Id, C, K> {
     pub mainline_cache: &'a mut FastMap<Id, Option<Id>>,
     /// Keys whose events are allowed to decide their own value.
     pub conflicted_keys: &'a crate::FastSet<(EventType, K)>,
+    /// Stop the power-level mainline walk at this checkpoint event instead of
+    /// following its auth chain into pre-checkpoint history.
+    pub mainline_floor: Option<&'a Id>,
 }
 
 impl<'a, Id, C, K> ResolveCaches<'a, Id, C, K> {
@@ -749,6 +752,7 @@ impl<'a, Id, C, K> ResolveCaches<'a, Id, C, K> {
             external_auth_cache,
             mainline_cache,
             conflicted_keys,
+            mainline_floor: None,
         }
     }
 }
@@ -1055,6 +1059,7 @@ where
         &resolved,
         &sort_context,
         caches.mainline_cache,
+        caches.mainline_floor,
         empty_key,
         version,
     );

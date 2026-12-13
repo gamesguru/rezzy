@@ -176,6 +176,7 @@ struct Occurrence<'a, Id> {
 
 /// Shared body of the public `resolve_state_maps*` entry points: resolves with
 /// an optional shared reachability index and optional reusable caches.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_with<R: crate::basespec::rules::Rules, Id, C, S>(
     rules: R,
     state_maps: &[SharedState<Id>],
@@ -184,6 +185,7 @@ pub(crate) fn resolve_with<R: crate::basespec::rules::Rules, Id, C, S>(
     reachability: Option<&crate::resolve::reachability::RangePrefilterReachability<Id>>,
     caches: Option<&mut ForkResolveCaches<Id, C>>,
     precomputed_auth_diff: Option<&[Id]>,
+    mainline_floor: Option<&Id>,
 ) -> SharedState<Id>
 where
     Id: EventId,
@@ -215,6 +217,7 @@ where
             auth_cache,
             mainline_cache,
             precomputed_auth_diff,
+            mainline_floor,
         },
     )
     .0
@@ -363,6 +366,57 @@ pub(crate) fn chain_difference<Id: EventId>(chains: &[FastSet<Id>]) -> Vec<Id> {
     diff
 }
 
+/// Computes the auth difference for states that sit above a checkpoint.
+///
+/// `common_state` is the resolved checkpoint state. By the caller's contract
+/// every event in it is shared by all `state_maps`' auth closures, so the walk
+/// treats it as a common prefix: it never fetches or traverses those events,
+/// and therefore never needs pre-checkpoint history. Everything outside the
+/// prefix is walked exactly like [`auth_difference`].
+///
+/// This is the checkpoint-aware counterpart of [`auth_difference`]: the latter
+/// expands the unconflicted state's auth closure up front, which requires the
+/// whole (potentially unbounded) pre-checkpoint context.
+pub(crate) fn auth_difference_until_common<Id, K>(
+    common_state: &SharedState<Id, K>,
+    state_maps: &[SharedState<Id, K>],
+    conflicted_ids: &[Id],
+    mut event_auth: impl FnMut(&Id, bool) -> Option<(u64, Vec<Id>)>,
+) -> Result<Vec<Id>, Id>
+where
+    Id: EventId,
+    K: Ord + Clone,
+{
+    let common: FastSet<Id> = common_state.values().cloned().collect();
+    let conflicted: FastSet<&Id> = conflicted_ids.iter().collect();
+
+    let mut chains = Vec::with_capacity(state_maps.len());
+    for state in state_maps {
+        let mut visited = FastSet::default();
+        let mut stack: Vec<Id> = Vec::new();
+        for id in state.values().filter(|id| conflicted.contains(id)) {
+            if common.contains(id) {
+                continue;
+            }
+            let (_, auth_ids) = event_auth(id, true).ok_or_else(|| id.clone())?;
+            enqueue_conflicted_auth_events(auth_ids, &common, &mut visited, &mut stack);
+        }
+
+        let mut chain = FastSet::default();
+        while let Some(id) = stack.pop() {
+            if common.contains(&id) {
+                continue;
+            }
+            let (_, auth_ids) = event_auth(&id, true).ok_or_else(|| id.clone())?;
+            enqueue_conflicted_auth_events(auth_ids, &common, &mut visited, &mut stack);
+            chain.insert(id);
+        }
+        chains.push(chain);
+    }
+
+    Ok(chain_difference(&chains))
+}
+
 /// Marks unseen auth IDs visited and queues them, excluding IDs already
 /// reached from unconflicted state.
 fn enqueue_conflicted_auth_events<Id>(
@@ -431,7 +485,16 @@ where
     C: EventContent + Clone,
     S: core::hash::BuildHasher,
 {
-    resolve_with(rules, state_maps, event_context, version, None, None, None)
+    resolve_with(
+        rules,
+        state_maps,
+        event_context,
+        version,
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 #[must_use]
@@ -450,6 +513,7 @@ where
         state_maps,
         event_context,
         version,
+        None,
         None,
         None,
         None,
@@ -482,6 +546,7 @@ where
         event_context,
         version,
         Some(reachability),
+        None,
         None,
         None,
     )
@@ -539,6 +604,7 @@ where
         Some(reachability),
         Some(caches),
         None,
+        None,
     )
 }
 
@@ -562,6 +628,7 @@ where
         version,
         Some(reachability),
         Some(caches),
+        None,
         None,
     )
 }
@@ -595,6 +662,7 @@ where
         Some(reachability),
         Some(caches),
         Some(precomputed_auth_diff),
+        None,
     )
 }
 // jscpd:ignore-end
@@ -604,6 +672,10 @@ struct ResolveOptions<'a, Id, C, K> {
     auth_cache: Option<&'a mut crate::state::at::LocalAuthCache<Id, C, K>>,
     mainline_cache: Option<&'a mut crate::FastMap<Id, Option<Id>>>,
     precomputed_auth_diff: Option<&'a [Id]>,
+    /// Stop the power-level mainline walk at this event (the checkpoint's
+    /// resolved power-level event) instead of following its auth chain into
+    /// pre-checkpoint history.
+    mainline_floor: Option<&'a Id>,
 }
 
 /// Resolves parent state maps and returns the result with the candidate keys
@@ -638,6 +710,7 @@ where
         auth_cache,
         mainline_cache,
         precomputed_auth_diff,
+        mainline_floor,
     } = options;
     assert!(
         !state_maps.is_empty(),
@@ -764,6 +837,9 @@ where
         Some(cache) => cache,
         None => &mut fallback_mainline,
     };
+    let mut resolve_caches =
+        crate::resolve::iterative::ResolveCaches::new(auth_cache, mainline_cache, &conflicted_keys);
+    resolve_caches.mainline_floor = mainline_floor;
     let resolved = crate::resolve::iterative::resolve_iterative_sort_with_all_caches(
         rules,
         crate::resolve::iterative::IterativeInputs::new(
@@ -774,7 +850,7 @@ where
             &mut pl_cache,
             empty_key,
         ),
-        crate::resolve::iterative::ResolveCaches::new(auth_cache, mainline_cache, &conflicted_keys),
+        resolve_caches,
     );
     (resolved, diff_keys)
 }
@@ -841,6 +917,7 @@ where
             auth_cache: None,
             mainline_cache: None,
             precomputed_auth_diff: None,
+            mainline_floor: None,
         },
     );
 

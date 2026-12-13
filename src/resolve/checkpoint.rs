@@ -272,11 +272,17 @@ fn key_of<Id, C>(event: &LeanEvent<Id, C>) -> (EventType, alloc::string::String)
 /// * **H4** every non-power conflicted event orders by a power-levels event in
 ///   the suffix or the checkpoint's own.
 ///
-/// `event_context` must contain the checkpoint state events and the suffix
-/// events, and must not need anything older. `suffix_ids` names the suffix.
+/// `event_context` must contain the checkpoint state events, the suffix events,
+/// and every event those suffix events cite. It does not need the auth closure
+/// of unconflicted checkpoint events: the auth difference treats the checkpoint
+/// state as a shared prefix (`auth_difference_until_common`) and the mainline
+/// walk stops at the checkpoint's resolved power-level event. `suffix_ids`
+/// names the suffix.
+///
 /// The hit conditions are sufficient, not necessary: a miss does not mean the
-/// answers would differ. The conditions are checked by differential tests, not
-/// proved; see `docs/4511-checkpoint-compositionality.md`.
+/// answers would differ. The conditions are checked by the deterministic
+/// differential fuzzer in `tests/unit/test_checkpoint_fuzz.rs`, not proved; see
+/// `docs/4511-checkpoint-compositionality.md`.
 #[must_use]
 #[allow(clippy::implicit_hasher, clippy::too_many_lines)]
 pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S: BuildHasher>(
@@ -306,7 +312,8 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
             if !suffix.contains(prev) && !frontier.contains(prev) {
                 return miss(M::HeadNotDominated(prev.clone()));
             }
-        }        // Fail closed on dangling citations even in unconflicted suffix
+        }
+        // Fail closed on dangling citations even in unconflicted suffix
         // events, which the chain walk below would never reach.
         for a in &event.auth_events {
             if !event_context.contains_key(a) {
@@ -367,11 +374,20 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         Ok(!conflicted_keys.contains(&key))
     };
 
+    // H3: the checkpoint may not decide a conflicted auth key. Check this
+    // before the auth-edge walk so the reason is deterministic regardless of
+    // which head is inspected first.
+    for key in &conflicted_keys {
+        if AUTH_TYPES.contains(&key.0.as_str()) {
+            if let Some(id) = checkpoint_state.get(key) {
+                return miss(M::ContestedCheckpointAuthKey(id.clone()));
+            }
+        }
+    }
+
     let mut checked: FastSet<Id> = FastSet::default();
     let mut power_checks: Vec<&LeanEvent<Id, C>> = Vec::new();
-    let mut chains: Vec<FastSet<Id>> = Vec::with_capacity(head_deltas.len());
     for i in 0..head_deltas.len() {
-        let mut chain: FastSet<Id> = FastSet::default();
         let mut stack: Vec<Id> = Vec::new();
         let seeds: Vec<Id> = conflicted_keys
             .iter()
@@ -404,11 +420,9 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         }
         while let Some(id) = stack.pop() {
             if suffix.contains(&id) {
-                if chain.insert(id.clone()) {
+                if checked.insert(id.clone()) {
                     let event = &event_context[&id];
-                    if checked.insert(id.clone()) {
-                        power_checks.push(event);
-                    }
+                    power_checks.push(event);
                     stack.extend(event.auth_events.iter().cloned());
                 }
             } else {
@@ -419,7 +433,6 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
                 }
             }
         }
-        chains.push(chain);
     }
 
     // H4: non-power conflicted events must not order below the checkpoint.
@@ -443,7 +456,6 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         }
     }
 
-    let auth_diff = crate::resolve::multi::chain_difference(&chains);
     let heads: Vec<SharedState<Id>> = head_deltas
         .iter()
         .map(|delta| {
@@ -454,6 +466,30 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
             state
         })
         .collect();
+
+    // The auth difference is walked over the suffix only: the checkpoint state
+    // is the shared prefix, so the routine never fetches or traverses its auth
+    // closure (which may not even be in `event_context`).
+    let conflicted_vec: Vec<Id> = conflicted_ids.iter().cloned().collect();
+    let auth_diff = match crate::resolve::multi::auth_difference_until_common(
+        checkpoint_state,
+        &heads,
+        &conflicted_vec,
+        |id, with_auth| {
+            event_context.get(id).map(|ev| {
+                let auth = if with_auth {
+                    ev.auth_events.clone()
+                } else {
+                    Vec::new()
+                };
+                (ev.depth, auth)
+            })
+        },
+    ) {
+        Ok(diff) => diff,
+        Err(id) => return miss(M::MissingAuthEvent(id)),
+    };
+
     CheckpointResolution::Hit(crate::resolve::multi::resolve_with(
         rules,
         &heads,
@@ -462,6 +498,7 @@ pub fn resolve_from_checkpoint_heads_rules<R: Rules, C: EventContent + Clone, S:
         None,
         None,
         Some(&auth_diff),
+        sigma_pl.as_ref(),
     ))
 }
 
