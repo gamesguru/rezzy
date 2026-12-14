@@ -56,5 +56,7 @@ mod test_utils;
 mod test_v2_power_events;
 
 mod test_checkpoint_compositionality;
+mod test_soft_fail_resurrection;
 mod test_state_reset_class1_witnesses;
+mod test_state_reset_class2b_witness;
 mod test_three_tier_checkpoint_probe;
