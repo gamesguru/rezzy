@@ -55,6 +55,7 @@ mod test_tombstone;
 mod test_utils;
 mod test_v2_power_events;
 
+mod test_banned_user_redaction;
 mod test_checkpoint_compositionality;
 mod test_soft_fail_resurrection;
 mod test_state_reset_class1_witnesses;
