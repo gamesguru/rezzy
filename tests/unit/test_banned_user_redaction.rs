@@ -19,13 +19,17 @@
 //! These tests measure rezzy's behaviour; they do not formalize the result.
 
 use crate::test_lib::make_event;
-use rezzy::auth::{check_auth, validate_forward_extremity, ForwardExtremityResult, RoomState};
+use rezzy::auth::{
+    apply_authorized_redactions, apply_authorized_redactions_with_state_at, check_auth,
+    validate_forward_extremity, ForwardExtremityResult, RoomState,
+};
 use rezzy::basespec::rezzy_types::split_redaction_content;
 use rezzy::json;
 use rezzy::*;
 
 const ADMIN: &str = "@admin:example.com";
 const BOB: &str = "@bob:example.com";
+const MALLORY: &str = "@mallory:example.com";
 
 fn put(state: &mut RoomState, event: LeanEvent) {
     state.insert(
@@ -122,4 +126,101 @@ fn redacting_a_member_event_keeps_membership() {
         "profile data is stripped"
     );
     assert!(kept.get("avatar_url").is_none(), "profile data is stripped");
+}
+
+/// The membership event that Bob's redaction targets, with profile fields.
+fn target_member() -> LeanEvent {
+    make_event(
+        "$old_member",
+        "m.room.member",
+        Some(BOB),
+        BOB,
+        json!({
+            "membership": "join",
+            "displayname": "Bob",
+            "avatar_url": "mxc://example.com/bob",
+        }),
+    )
+}
+
+/// Applying the pre-ban redaction against its event-time state strips the
+/// profile fields through the real application path, not just the content
+/// splitter, and leaves the membership identity pairing intact.
+#[test]
+fn preban_redaction_application_strips_profile_only() {
+    let before_ban = state_with_bob("join", BOB);
+    let mut batch = vec![target_member(), redaction()];
+    let report = apply_authorized_redactions_with_state_at(
+        &mut batch,
+        |_| Some(&before_ban),
+        StateResVersion::V2_1,
+        "12",
+    );
+    assert!(
+        report
+            .applied
+            .contains(&("$redact".to_owned(), "$old_member".to_owned())),
+        "the pre-ban self-redaction must be applied: {report:?}"
+    );
+    let target = batch
+        .iter()
+        .find(|e| e.event_id == "$old_member")
+        .expect("target present");
+    assert_eq!(
+        target.content.get("membership"),
+        Some(&json!("join")),
+        "the membership value survives"
+    );
+    assert!(
+        target.content.get("displayname").is_none(),
+        "the display name is stripped"
+    );
+    assert!(
+        target.content.get("avatar_url").is_none(),
+        "the avatar URL is stripped"
+    );
+    assert_eq!(target.sender, BOB);
+    assert_eq!(target.state_key.as_deref(), Some(BOB));
+}
+
+/// Application is about the target's sender or the redact power, not the
+/// redactor's current membership: the same valid redaction still applies
+/// against the post-ban snapshot.
+#[test]
+fn application_does_not_recheck_membership() {
+    let after_ban = state_with_bob("ban", ADMIN);
+    let mut batch = vec![target_member(), redaction()];
+    let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
+    assert!(
+        report
+            .applied
+            .contains(&("$redact".to_owned(), "$old_member".to_owned())),
+        "application does not revisit membership: {report:?}"
+    );
+}
+
+/// A banned user with no redact power cannot use the same path on someone
+/// else's membership event; only the same-sender exception makes it apply.
+#[test]
+fn banned_user_cannot_redact_another_users_membership() {
+    let after_ban = state_with_bob("ban", ADMIN);
+    let mut other = redaction();
+    other.event_id = "$mallory_redact".to_owned();
+    other.sender = MALLORY.to_owned();
+    let mut batch = vec![target_member(), other];
+    let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
+    assert!(
+        report
+            .skipped_unauthorized
+            .contains(&("$mallory_redact".to_owned(), "$old_member".to_owned())),
+        "an unrelated PL-0 sender must not strip the membership: {report:?}"
+    );
+    let target = batch
+        .iter()
+        .find(|e| e.event_id == "$old_member")
+        .expect("target present");
+    assert!(
+        target.content.get("displayname").is_some(),
+        "the unauthorized redaction leaves the profile intact"
+    );
 }
