@@ -2494,12 +2494,12 @@ fn mallory_self_redaction_fixture() -> (rezzy::auth::RoomState, LeanEvent, LeanE
     let state = admin_pl_state(rezzy::json!({
         "@admin:example.com": 100,
         "@bob:example.com": 0,
-        "@mallory:example.com": 0
+        "@mallory:other.example": 0
     }));
     let msg = secret_msg(10);
     let mallory_redact = redaction(
         "$mallory_redact:example.com",
-        "@mallory:example.com",
+        "@mallory:other.example",
         11,
         "$msg:example.com",
     );
@@ -3552,9 +3552,9 @@ fn test_ingest_events_does_not_apply_unauthorized_redaction() {
 }
 
 /// The authorization boundary for redaction application. `apply_authorized_redactions`
-/// must strip a target only when the redaction's sender is authorized: the target's
-/// own sender, or a sender with the `redact` power level (v1/v2 also allow same-domain).
-/// An unrelated sender with no power must NOT strip anything.
+/// must strip a target only when the redaction's sender is authorized: the same
+/// sender domain as the target, or a sender with the `redact` power level.
+/// A cross-domain sender with no power must NOT strip anything.
 #[test]
 fn test_apply_authorized_redactions_only_strips_authorized_targets() {
     use rezzy::auth::apply_authorized_redactions;
@@ -3564,7 +3564,8 @@ fn test_apply_authorized_redactions_only_strips_authorized_targets() {
     // own message, which the spec always permits).
     let (state, msg, mallory_redact, self_redact) = mallory_self_redaction_fixture();
 
-    // Unauthorized: mallory (PL 0 < redact 50, not the target's sender) must NOT strip.
+    // Unauthorized: mallory is cross-domain, PL 0 < redact 50, and not the
+    // target's sender, so none of the branches apply.
     let mut events = vec![msg.clone(), mallory_redact.clone()];
     let report = apply_authorized_redactions(&mut events, &state, StateResVersion::V2, "11");
     assert!(
@@ -3870,40 +3871,42 @@ fn test_apply_authorized_redactions_event_time_vs_final_state_diverge() {
 
 /// Legacy room-v1/v2 rule 11: a redactor (even low-PL, non-sender) is allowed
 /// if the redacted target's domain (from `redacts`) matches the redaction's own
-/// event-id domain. Cross-domain is rejected.
+/// event-id domain. This branch is separate from the sender-domain branch, so
+/// the sender here is cross-domain to isolate rule 11.
 #[test]
 fn test_apply_authorized_redactions_v1_v2_domain_rule() {
     use rezzy::auth::apply_authorized_redactions;
     use rezzy::StateResVersion;
 
-    // Mallory PL 0, not bob, redact level 50.
+    // Mallory PL 0, cross-domain from bob, redact level 50.
     let state = admin_pl_state(rezzy::json!({
         "@admin:example.com": 100,
-        "@mallory:example.com": 0
+        "@mallory:other.example": 0
     }));
 
     let msg = secret_msg(10);
 
-    // Same domain (example.com): rule 11 allows it.
-    let same_domain = redaction(
+    // Event-ID domain matches example.com even though the sender is cross-domain:
+    // the v1/v2 rule 11 branch allows it.
+    let rule_11 = redaction(
         "$redact:example.com",
-        "@mallory:example.com",
+        "@mallory:other.example",
         11,
         "$msg:example.com",
     );
-    let mut events = vec![msg.clone(), same_domain.clone()];
+    let mut events = vec![msg.clone(), rule_11.clone()];
     let report = apply_authorized_redactions(&mut events, &state, StateResVersion::V1, "1");
     assert!(
         report
             .applied
             .contains(&("$redact:example.com".into(), "$msg:example.com".into())),
-        "same-domain v1 redaction must be authorized via rule 11: {report:?}"
+        "same-event-id-domain v1 redaction must be authorized via rule 11: {report:?}"
     );
 
-    // Cross-domain: target on example.com, redaction on other.com -> rejected.
+    // Cross-domain sender *and* cross-domain event ID -> rejected.
     let cross_domain = redaction(
         "$redact:other.com",
-        "@mallory:example.com",
+        "@mallory:other.example",
         12,
         "$msg:example.com",
     );

@@ -14,7 +14,15 @@
 //!   candidate (see `SoftFail.lean`) but is not accepted as a forward
 //!   extremity.
 //! * Redacting an `m.room.member` event strips profile data but keeps
-//!   `membership`, so a redaction cannot change who is joined.
+//!   `membership`, so a redaction cannot change who is joined. Room v11+ also
+//!   keeps the `join_authorised_via_users_server` and
+//!   `third_party_invite.signed` identity bindings; v10 keeps only the former
+//!   and pre-v9 keeps neither.
+//!
+//! * The spec's v3+ "handling redactions" rule applies when the redaction
+//!   sender's domain matches the target sender's domain (or the redactor meets
+//!   `redact`), not only when the sender is identical. Both cases are pinned
+//!   below.
 //!
 //! These tests measure rezzy's behaviour; they do not formalize the result.
 
@@ -29,6 +37,8 @@ use rezzy::*;
 
 const ADMIN: &str = "@admin:example.com";
 const BOB: &str = "@bob:example.com";
+// Same homeserver as Bob: the spec's v3+ redaction application rule applies a
+// same-domain peer's redaction even without the `redact` power level.
 const MALLORY: &str = "@mallory:example.com";
 
 fn put(state: &mut RoomState, event: LeanEvent) {
@@ -128,6 +138,32 @@ fn redacting_a_member_event_keeps_membership() {
     assert!(kept.get("avatar_url").is_none(), "profile data is stripped");
 }
 
+/// Redacting a ban event strips non-allowlisted content such as `reason` but
+/// cannot turn the ban into a different membership. This is the same-domain
+/// peer edge case in prose: a peer on the target's homeserver may redact the
+/// event, and `membership: "ban"` survives.
+#[test]
+fn redacting_a_ban_event_strips_reason_but_keeps_ban() {
+    let content = json!({
+        "membership": "ban",
+        "reason": "spam",
+        "displayname": "Bob",
+        "avatar_url": "mxc://example.com/bob",
+    });
+    let (kept, _rest) = split_redaction_content(&content, "m.room.member", "12");
+    assert_eq!(
+        kept.get("membership"),
+        Some(&json!("ban")),
+        "the ban itself survives the redaction"
+    );
+    assert!(kept.get("reason").is_none(), "reason is stripped");
+    assert!(
+        kept.get("displayname").is_none(),
+        "profile data is stripped"
+    );
+    assert!(kept.get("avatar_url").is_none(), "profile data is stripped");
+}
+
 /// The membership event that Bob's redaction targets, with profile fields.
 fn target_member() -> LeanEvent {
     make_event(
@@ -199,10 +235,11 @@ fn application_does_not_recheck_membership() {
     );
 }
 
-/// A banned user with no redact power cannot use the same path on someone
-/// else's membership event; only the same-sender exception makes it apply.
+/// A same-domain peer with no redact power can apply a redaction under the
+/// spec's v3+ handling rule, even though the redactor is not the target's
+/// sender and has no power level.
 #[test]
-fn banned_user_cannot_redact_another_users_membership() {
+fn same_domain_peer_can_redact_another_users_membership() {
     let after_ban = state_with_bob("ban", ADMIN);
     let mut other = redaction();
     other.event_id = "$mallory_redact".to_owned();
@@ -211,16 +248,59 @@ fn banned_user_cannot_redact_another_users_membership() {
     let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
     assert!(
         report
-            .skipped_unauthorized
+            .applied
             .contains(&("$mallory_redact".to_owned(), "$old_member".to_owned())),
-        "an unrelated PL-0 sender must not strip the membership: {report:?}"
+        "the sender's domain matches the target sender's domain: {report:?}"
     );
     let target = batch
         .iter()
         .find(|e| e.event_id == "$old_member")
         .expect("target present");
-    assert!(
-        target.content.get("displayname").is_some(),
-        "the unauthorized redaction leaves the profile intact"
+    assert!(target.content.get("displayname").is_none());
+}
+
+/// The same-domain branch is an exception, not a general one: a cross-domain
+/// sender without the `redact` power remains unauthorized.
+#[test]
+fn cross_domain_peer_without_redact_power_cannot_redact() {
+    let after_ban = state_with_bob("ban", ADMIN);
+    let mut other = redaction();
+    other.event_id = "$mallory_redact".to_owned();
+    other.sender = "@mallory:elsewhere.com".to_owned();
+    let mut batch = vec![target_member(), other];
+    let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
+    assert!(report
+        .skipped_unauthorized
+        .contains(&("$mallory_redact".to_owned(), "$old_member".to_owned())));
+    let target = batch
+        .iter()
+        .find(|e| e.event_id == "$old_member")
+        .expect("target present");
+    assert!(target.content.get("displayname").is_some());
+}
+
+#[test]
+fn member_redaction_preserves_3pid_fields_only_in_v11_plus() {
+    let content = json!({
+        "membership": "join",
+        "join_authorised_via_users_server": "@moderator:example.com",
+        "third_party_invite": {
+            "signed": {"mxid": BOB, "token": "invite-token"},
+            "displayname": "stripped"
+        }
+    });
+    let (v10, _) = split_redaction_content(&content, "m.room.member", "10");
+    let (v12, _) = split_redaction_content(&content, "m.room.member", "12");
+
+    assert_eq!(v10.get("membership"), Some(&json!("join")));
+    assert!(v10.get("join_authorised_via_users_server").is_some());
+    assert!(v10.get("third_party_invite").is_none());
+
+    assert_eq!(v12.get("membership"), Some(&json!("join")));
+    assert!(v12.get("join_authorised_via_users_server").is_some());
+    assert_eq!(
+        v12.pointer("/third_party_invite/signed"),
+        content.pointer("/third_party_invite/signed")
     );
+    assert!(v12.pointer("/third_party_invite/displayname").is_none());
 }

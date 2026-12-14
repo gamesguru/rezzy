@@ -1516,7 +1516,7 @@ pub(crate) fn get_redact_power_level<Id, C: EventContent, E: EventLike<Id = Id, 
 /// Whether `redaction` is authorized to redact `target`, given the room state.
 ///
 /// Mirrors the spec's redaction rule:
-/// - the target's own sender may always redact their own event;
+/// - a sender from the target sender's domain may redact the event;
 /// - a sender whose power level is at least the `redact` level may redact
 ///   others' events;
 /// - room versions 1–2 additionally allow a redaction whose `redacts` target
@@ -1535,7 +1535,9 @@ where
     E: EventLike<Id = Id, Content = C>,
     K: StateKey,
 {
-    if redaction.sender() == target.sender() {
+    if !matches!(room_version, "1" | "2")
+        && crate::basespec::rezzy_types::domain_matches(redaction.sender(), target.sender())
+    {
         return true;
     }
     let sender_pl = user::get_sender_power_level(redaction.sender(), state, version);
