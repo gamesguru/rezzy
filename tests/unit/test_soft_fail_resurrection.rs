@@ -9,15 +9,15 @@
 //!
 //! Concretely:
 //!
-//! * `@bob` has PL 50 and may change the join rules.
+//! * `@carol` has PL 50 and may change the join rules; `@bob` has PL 0.
 //! * Branch A (the receiving server's current state): Alice sets the room to
 //!   invite-only (`$jr_invite`).
-//! * Branch B: Bob concurrently sets the room back to public (`$jr_public`),
-//!   and then Bob joins (`$bob_join`), citing `$jr_public`.
+//! * Branch B: Carol concurrently sets the room back to public
+//!   (`$jr_public`), and then Bob joins (`$bob_join`), citing `$jr_public`.
 //! * The server sees Bob's join while it holds Branch A, so the current-state
 //!   pass soft-fails it. The join remains in the DAG.
 //! * At the merge the power phase applies higher sender power first, so
-//!   Alice's invite rule (PL 100) is overwritten by Bob's public rule
+//!   Alice's invite rule (PL 100) is overwritten by Carol's public rule
 //!   (PL 50). The iterative auth pass then admits Bob's join.
 //!
 //! This pins the difference between soft failure (a local, context-dependent
@@ -69,6 +69,7 @@ fn room_key_of(event: &LeanEvent) -> (String, String) {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn events() -> Vec<LeanEvent> {
     vec![
         event(
@@ -96,6 +97,18 @@ fn events() -> Vec<LeanEvent> {
             &["$create"],
         ),
         event(
+            "$jr0",
+            "m.room.join_rules",
+            Some(""),
+            ALICE,
+            json!({"join_rule": "public"}),
+            3,
+            3,
+            100,
+            &["$alice_join"],
+            &["$create", "$alice_join"],
+        ),
+        event(
             "$pl",
             "m.room.power_levels",
             Some(""),
@@ -105,10 +118,10 @@ fn events() -> Vec<LeanEvent> {
                 "events": {"m.room.join_rules": 50},
                 "state_default": 50,
             }),
-            3,
-            3,
+            4,
+            4,
             100,
-            &["$alice_join"],
+            &["$jr0"],
             &["$create", "$alice_join"],
         ),
         event(
@@ -117,11 +130,11 @@ fn events() -> Vec<LeanEvent> {
             Some(CAROL),
             CAROL,
             json!({"membership": "join"}),
-            4,
+            5,
             5,
             50,
             &["$pl"],
-            &["$create", "$alice_join", "$pl"],
+            &["$create", "$jr0", "$pl"],
         ),
         event(
             "$jr_invite",
@@ -129,7 +142,7 @@ fn events() -> Vec<LeanEvent> {
             Some(""),
             ALICE,
             json!({"join_rule": "invite"}),
-            5,
+            6,
             10,
             100,
             &["$carol_join"],
@@ -141,7 +154,7 @@ fn events() -> Vec<LeanEvent> {
             Some(""),
             CAROL,
             json!({"join_rule": "public"}),
-            5,
+            6,
             20,
             50,
             &["$carol_join"],
@@ -153,7 +166,7 @@ fn events() -> Vec<LeanEvent> {
             Some(BOB),
             BOB,
             json!({"membership": "join"}),
-            6,
+            7,
             30,
             0,
             &["$jr_public"],
@@ -162,14 +175,31 @@ fn events() -> Vec<LeanEvent> {
     ]
 }
 
-const BRANCH_A: [&str; 5] = ["$create", "$alice_join", "$pl", "$carol_join", "$jr_invite"];
-const BRANCH_B: [&str; 6] = [
+const BRANCH_A: [&str; 6] = [
     "$create",
     "$alice_join",
+    "$jr0",
+    "$pl",
+    "$carol_join",
+    "$jr_invite",
+];
+const BRANCH_B: [&str; 7] = [
+    "$create",
+    "$alice_join",
+    "$jr0",
     "$pl",
     "$carol_join",
     "$jr_public",
     "$bob_join",
+];
+/// Branch B's state *before* the candidate, for the forward-extremity check.
+const BRANCH_B_BEFORE_JOIN: [&str; 6] = [
+    "$create",
+    "$alice_join",
+    "$jr0",
+    "$pl",
+    "$carol_join",
+    "$jr_public",
 ];
 
 fn room_state(context: &rezzy::HashMap<String, LeanEvent>, ids: &[&str]) -> RoomState {
@@ -223,7 +253,7 @@ fn soft_failed_join_is_soft_failed_before_merge() {
         state
     };
     let branch_a = room_state(&context, &BRANCH_A);
-    let branch_b = room_state(&context, &BRANCH_B);
+    let branch_b = room_state(&context, &BRANCH_B_BEFORE_JOIN);
     assert!(
         matches!(
             validate_forward_extremity(join, &auth_state, &branch_a, StateResVersion::V2_1, None),

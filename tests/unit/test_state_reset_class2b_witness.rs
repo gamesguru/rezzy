@@ -25,6 +25,15 @@
 //! `UnintendedAuthCollapse`: a lower-power concurrent admin event collapses a
 //! higher-power user's otherwise authorized membership.
 //!
+//! The concurrent shape above relies on the sender-power proxy: Carol is
+//! authorized for `m.room.join_rules`, so one can argue her change is
+//! legitimate for that key. The cascading witness at the end of this file
+//! removes the question. Carol's `invite` is a causal *ancestor* of Alice's
+//! reopening, which is an ancestor of Bob's (PL 0) join, so no concurrent
+//! admin acted at all. The power phase still applies the superseded `invite`
+//! last, and Bob's join is collapsed (a Class 1 inversion feeding a Class 2b
+//! collapse).
+//!
 //! These tests measure rezzy's behaviour and pin it as a witness for
 //! `StateResetExhaustive.lean`; they do not claim the outcome is desirable.
 
@@ -162,7 +171,7 @@ fn merge_dag(invite_power: i64, invite_prev: &str) -> Vec<LeanEvent> {
         6,
         50,
         100,
-        &["$pl"],
+        &["$carol_join"],
         &["$create", "$jr_public", "$pl"],
     ));
     events.push(event(
@@ -209,17 +218,18 @@ fn resolve_merge(
 }
 
 /// The candidate is authorized on its own branch: the forward-extremity check
-/// (against Branch A's state) is `Valid`, not rejected and not soft-failed.
+/// (against Branch A's state before the join) is `Valid`, not rejected and not soft-failed.
 #[test]
 fn class2b_candidate_is_valid_on_its_branch() {
-    let events = merge_dag(50, "$pl");
+    let events = merge_dag(50, "$carol_join");
     let context: rezzy::HashMap<String, LeanEvent> = events
         .iter()
         .cloned()
         .map(|e| (e.event_id.clone(), e))
         .collect();
     let mut branch_a = RoomState::new();
-    for id in SHARED.iter().copied().chain(["$jr_public", "$bob_join"]) {
+    // State *before* the candidate: Branch A without `$bob_join` itself.
+    for id in SHARED.iter().copied().chain(["$jr_public"]) {
         let e = &context[id];
         branch_a.insert(room_key_of(e), e.clone());
     }
@@ -243,7 +253,7 @@ fn class2b_candidate_is_valid_on_its_branch() {
 /// authorized join is rejected against it, collapsing his membership key.
 #[test]
 fn class2b_lower_power_join_rules_collapses_higher_power_join() {
-    let events = merge_dag(50, "$pl");
+    let events = merge_dag(50, "$carol_join");
     let resolved = resolve_merge(&events);
     let join_rules_key = (
         rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
@@ -306,7 +316,7 @@ fn class2b_lower_power_join_rules_collapses_higher_power_join() {
 /// Bob's join survives. This isolates the collapse to the auth-key conflict.
 #[test]
 fn class2b_public_rule_control_keeps_join() {
-    let mut events = merge_dag(50, "$pl");
+    let mut events = merge_dag(50, "$carol_join");
     for e in &mut events {
         if e.event_id == "$jr_invite" {
             e.content = json!({"join_rule": "public"});
@@ -330,7 +340,7 @@ fn class2b_public_rule_control_keeps_join() {
 /// is not an authority over Bob: power 50 < 100.
 #[test]
 fn class2b_blocker_is_concurrent_but_not_power_dominant() {
-    let events = merge_dag(50, "$pl");
+    let events = merge_dag(50, "$carol_join");
     let context: rezzy::HashMap<String, LeanEvent> = events
         .iter()
         .cloned()
@@ -352,4 +362,196 @@ fn class2b_blocker_is_concurrent_but_not_power_dominant() {
         join.auth_events.iter().any(|id| id == "$jr_public"),
         "the candidate cites the public rule that was valid on its branch"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cascading witness: Class 1 inversion feeding a Class 2b collapse, with no
+// concurrent lock-down at all.
+// ---------------------------------------------------------------------------
+
+/// Carol (PL 50) sets `invite`; Alice later reopens the room (`public`), which
+/// descends from Carol's event; Bob (PL 0) then joins under Alice's rule.
+/// Branch A is a stale branch that still holds Carol's `invite` rule.
+#[allow(clippy::too_many_lines)]
+fn cascade_dag() -> Vec<LeanEvent> {
+    vec![
+        event(
+            "$create",
+            "m.room.create",
+            Some(""),
+            ALICE,
+            json!({"creator": ALICE, "room_version": "12"}),
+            1,
+            1,
+            100,
+            &[],
+            &[],
+        ),
+        event(
+            "$alice_join",
+            "m.room.member",
+            Some(ALICE),
+            ALICE,
+            json!({"membership": "join"}),
+            2,
+            2,
+            100,
+            &["$create"],
+            &["$create"],
+        ),
+        event(
+            "$jr0",
+            "m.room.join_rules",
+            Some(""),
+            ALICE,
+            json!({"join_rule": "public"}),
+            3,
+            3,
+            100,
+            &["$alice_join"],
+            &["$create", "$alice_join"],
+        ),
+        event(
+            "$pl",
+            "m.room.power_levels",
+            Some(""),
+            ALICE,
+            json!({
+                "users": {"@carol:example.com": 50},
+                "events": {"m.room.join_rules": 50},
+                "state_default": 50,
+            }),
+            4,
+            4,
+            100,
+            &["$jr0"],
+            &["$create", "$alice_join"],
+        ),
+        event(
+            "$carol_join",
+            "m.room.member",
+            Some(CAROL),
+            CAROL,
+            json!({"membership": "join"}),
+            5,
+            5,
+            50,
+            &["$pl"],
+            &["$create", "$jr0", "$pl"],
+        ),
+        event(
+            "$jr_invite",
+            "m.room.join_rules",
+            Some(""),
+            CAROL,
+            json!({"join_rule": "invite"}),
+            6,
+            60,
+            50,
+            &["$carol_join"],
+            &["$create", "$carol_join", "$pl"],
+        ),
+        event(
+            "$jr_reopen",
+            "m.room.join_rules",
+            Some(""),
+            ALICE,
+            json!({"join_rule": "public"}),
+            7,
+            70,
+            100,
+            &["$jr_invite"],
+            &["$create", "$alice_join", "$pl"],
+        ),
+        event(
+            "$bob_join",
+            "m.room.member",
+            Some(BOB),
+            BOB,
+            json!({"membership": "join"}),
+            8,
+            80,
+            0,
+            &["$jr_reopen"],
+            &["$create", "$jr_reopen", "$pl"],
+        ),
+    ]
+}
+
+const CASCADE_SHARED: [&str; 5] = ["$create", "$alice_join", "$pl", "$carol_join", "$jr0"];
+
+fn cascade_resolve(
+    events: &[LeanEvent],
+) -> rezzy::PersistentOrdMap<(rezzy::basespec::event_types::EventType, String), String> {
+    let context: rezzy::HashMap<String, LeanEvent> = events
+        .iter()
+        .cloned()
+        .map(|e| (e.event_id.clone(), e))
+        .collect();
+    let state_for = |ids: &[&str]| {
+        let mut state = rezzy::PersistentOrdMap::new();
+        for id in ids {
+            let e = &context[*id];
+            state.insert(key_of(e), e.event_id.clone());
+        }
+        state
+    };
+    let stale: Vec<&str> = CASCADE_SHARED
+        .iter()
+        .copied()
+        .chain(["$jr_invite"])
+        .collect();
+    let fresh: Vec<&str> = CASCADE_SHARED
+        .iter()
+        .copied()
+        .chain(["$jr_invite", "$jr_reopen", "$bob_join"])
+        .collect();
+    let (a, b) = (state_for(&stale), state_for(&fresh));
+    rezzy::with_rules!(StateResVersion::V2_1, rules =>
+        rezzy::resolve_state_maps_with(rules, &[a, b], &context, StateResVersion::V2_1)
+    )
+}
+
+/// Nobody locks the room concurrently: Carol's `invite` is a causal ancestor
+/// of Alice's reopening, which is a causal ancestor of Bob's join. Yet the
+/// power phase applies the PL 100 reopening before the superseded PL 50
+/// `invite`, so `invite` is the resolved rule and Bob (PL 0) is collapsed.
+#[test]
+fn class2b_cascade_superseded_rule_collapses_later_join() {
+    let events = cascade_dag();
+    let resolved = cascade_resolve(&events);
+    let join_rules_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
+        String::new(),
+    );
+    let member_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.member"),
+        BOB.to_owned(),
+    );
+    assert_eq!(
+        resolved.get(&join_rules_key),
+        Some(&"$jr_invite".to_owned()),
+        "the superseded invite rule is applied last and wins"
+    );
+    assert_eq!(
+        resolved.get(&member_key),
+        None,
+        "Bob's join, authorized under the reopened room, is rejected"
+    );
+}
+
+/// The blocker is a strict causal ancestor of the candidate, so no concurrent
+/// admin override of any kind explains the collapse, whatever the authority
+/// definition.
+#[test]
+fn class2b_cascade_blocker_is_a_causal_ancestor() {
+    let events = cascade_dag();
+    let context: rezzy::HashMap<String, LeanEvent> = events
+        .iter()
+        .cloned()
+        .map(|e| (e.event_id.clone(), e))
+        .collect();
+    // `$bob_join` -> `$jr_reopen` -> `$jr_invite` along `prev_events`.
+    assert_eq!(context["$bob_join"].prev_events, ["$jr_reopen"]);
+    assert_eq!(context["$jr_reopen"].prev_events, ["$jr_invite"]);
 }
