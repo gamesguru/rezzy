@@ -240,10 +240,18 @@ fn application_does_not_recheck_membership() {
 /// sender and has no power level.
 #[test]
 fn same_domain_peer_can_redact_another_users_membership() {
-    let after_ban = state_with_bob("ban", ADMIN);
+    let mut after_ban = state_with_bob("ban", ADMIN);
+    put(
+        &mut after_ban,
+        member("$mallory_join", MALLORY, MALLORY, "join"),
+    );
     let mut other = redaction();
     other.event_id = "$mallory_redact".to_owned();
     other.sender = MALLORY.to_owned();
+    assert!(
+        check_auth(&other, &after_ban, StateResVersion::V2_1, None).is_ok(),
+        "the same-domain redactor must still be joined and pass event auth"
+    );
     let mut batch = vec![target_member(), other];
     let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
     assert!(
@@ -257,6 +265,27 @@ fn same_domain_peer_can_redact_another_users_membership() {
         .find(|e| e.event_id == "$old_member")
         .expect("target present");
     assert!(target.content.get("displayname").is_none());
+}
+
+#[test]
+fn rejected_same_domain_redaction_is_not_applied() {
+    let mut after_ban = state_with_bob("ban", ADMIN);
+    put(
+        &mut after_ban,
+        member("$mallory_join", MALLORY, MALLORY, "join"),
+    );
+    let mut rejected = redaction();
+    rejected.event_id = "$mallory_rejected_redact".to_owned();
+    rejected.sender = MALLORY.to_owned();
+    rejected.rejected = true;
+    let mut batch = vec![target_member(), rejected];
+    let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
+    assert!(report.applied.is_empty());
+    let target = batch
+        .iter()
+        .find(|event| event.event_id == "$old_member")
+        .expect("target present");
+    assert!(target.content.get("displayname").is_some());
 }
 
 /// The same-domain branch is an exception, not a general one: a cross-domain

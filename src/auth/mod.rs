@@ -1619,7 +1619,12 @@ pub(crate) fn event_id_to_wire_cow<Id: core::fmt::Display + 'static>(
 /// resolution: unlike [`crate::basespec::rezzy_types::ingest_events`] (which
 /// parses and verifies content hashes only and must not strip content), this
 /// function has the resolved state needed to check the redact power level and
-/// the target's sender. Unauthorized redactions leave the target untouched.
+/// the target's sender domain. It implements the *application* condition; it
+/// does not validate signatures, hashes, or event auth from scratch. Callers
+/// must supply events already validated/received and correctly mark rejected
+/// or soft-failed redactions. The room-version rule is: apply if the redaction
+/// sender meets the redact level, or (v3+) its domain matches the target
+/// sender's domain. Unauthorized redactions leave the target untouched.
 ///
 /// # Memory contract
 /// This is a pure, in-memory transform — it performs no I/O and owns no state.
