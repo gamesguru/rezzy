@@ -979,6 +979,45 @@ fn heads_single_head_update_matches_full() {
     }
 }
 
+/// Matrix soft-failed events remain in the DAG and participate in resolution
+/// like ordinary events. The checkpoint cache must therefore include a
+/// soft-failed suffix state event in its candidate set.
+#[test]
+fn heads_soft_failed_suffix_event_matches_full_resolution() {
+    let mut events = base_events();
+    let mut soft = evs(
+        "$topic_soft",
+        "m.room.topic",
+        "",
+        ALICE,
+        &["$topic0"],
+        &["$create", "$alice_join", "$pl"],
+        15,
+        json!({"topic": "soft-failed but retained"}),
+    );
+    soft.soft_fail = true;
+    events.push(soft);
+    let ctx = ctx_of(events);
+    let sigma = sigma_of(&ctx);
+    let deltas = [delta(&ctx, &["$topic_soft"])];
+    let full = full_of(
+        &ctx,
+        &[map_of(
+            &ctx,
+            &[&SHARED[..], &["$bob_ban", "$topic_soft"]].concat(),
+        )],
+    );
+
+    assert_eq!(
+        full.get(&key_of(&ctx["$topic_soft"])),
+        Some(&"$topic_soft".to_owned())
+    );
+    match heads_call(&ctx, &sigma, &deltas, &["$topic0"], &["$topic_soft"]) {
+        CheckpointResolution::Hit(s) => assert_eq!(s, full),
+        CheckpointResolution::Miss(r) => panic!("expected hit, got miss {r:?}"),
+    }
+}
+
 /// Trap 1: no post-hoc restoration. When every head replaces the checkpoint
 /// key with an unauthorized event, full v2.1 drops the key; the cache path must
 /// drop it too instead of resurrecting `$topic0`.
