@@ -161,7 +161,24 @@ const SHARED: [&str; 4] = ["$create", "$alice_join", "$pl", "$carol_join"];
 /// Branch A: Bob joins under the public rule.
 /// Branch B: Carol concurrently restricts the room to invite-only.
 fn merge_dag(invite_power: i64, invite_prev: &str) -> Vec<LeanEvent> {
+    merge_dag_with_bob_power(invite_power, invite_prev, 100)
+}
+
+/// Variant used to exercise the sender-power proxy's other boundary: a
+/// concurrent join-rule event can have at least the candidate's sender power
+/// while still winning through Kahn's lower-power-last polarity against the
+/// creator's public rule.
+fn merge_dag_with_bob_power(
+    invite_power: i64,
+    invite_prev: &str,
+    bob_power: i64,
+) -> Vec<LeanEvent> {
     let mut events = prefix();
+    let pl = events
+        .iter_mut()
+        .find(|e| e.event_id == "$pl")
+        .expect("prefix contains power levels");
+    pl.content["users"][BOB] = json!(bob_power);
     events.push(event(
         "$bob_join",
         "m.room.member",
@@ -170,7 +187,7 @@ fn merge_dag(invite_power: i64, invite_prev: &str) -> Vec<LeanEvent> {
         json!({"membership": "join"}),
         6,
         50,
-        100,
+        bob_power,
         &["$carol_join"],
         &["$create", "$jr_public", "$pl"],
     ));
@@ -362,6 +379,62 @@ fn class2b_blocker_is_concurrent_but_not_power_dominant() {
         join.auth_events.iter().any(|id| id == "$jr_public"),
         "the candidate cites the public rule that was valid on its branch"
     );
+}
+
+/// Case 4b: Carol's concurrent event is equal-or-higher power than Bob's
+/// candidate, but it still does not semantically override Alice's creator
+/// authority. Kahn applies Alice's public rule first and Carol's lower-power
+/// invite rule last; iterative auth then rejects Bob's otherwise-valid PL-0
+/// public join. This shows why sender-power dominance is only a proxy for
+/// per-key authority.
+#[test]
+fn case4b_power_dominant_concurrent_rule_is_not_semantic_override() {
+    let events = merge_dag_with_bob_power(50, "$carol_join", 0);
+    let context: rezzy::HashMap<String, LeanEvent> = events
+        .iter()
+        .cloned()
+        .map(|e| (e.event_id.clone(), e))
+        .collect();
+    let join = &context["$bob_join"];
+    let invite = &context["$jr_invite"];
+    assert_eq!(join.power_level, 0);
+    assert_eq!(invite.power_level, 50);
+    assert!(invite.power_level >= join.power_level);
+    assert!(!join.auth_events.iter().any(|id| id == "$jr_invite"));
+
+    let mut branch = RoomState::new();
+    for id in SHARED.iter().copied().chain(["$jr_public"]) {
+        let e = &context[id];
+        branch.insert(room_key_of(e), e.clone());
+    }
+    let auth_state = {
+        let mut state = RoomState::new();
+        for id in &join.auth_events {
+            let e = &context[id];
+            state.insert(room_key_of(e), e.clone());
+        }
+        state
+    };
+    assert_eq!(
+        validate_forward_extremity(join, &auth_state, &branch, StateResVersion::V2_1, None),
+        ForwardExtremityResult::Valid,
+        "Bob's join is valid against the public rule on its branch"
+    );
+
+    let resolved = resolve_merge(&events);
+    let join_rules_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
+        String::new(),
+    );
+    let member_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.member"),
+        BOB.to_owned(),
+    );
+    assert_eq!(
+        resolved.get(&join_rules_key),
+        Some(&"$jr_invite".to_owned())
+    );
+    assert_eq!(resolved.get(&member_key), None);
 }
 
 // ---------------------------------------------------------------------------
