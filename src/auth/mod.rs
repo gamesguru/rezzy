@@ -1516,7 +1516,7 @@ pub(crate) fn get_redact_power_level<Id, C: EventContent, E: EventLike<Id = Id, 
 /// Whether `redaction` is authorized to redact `target`, given the room state.
 ///
 /// Mirrors the spec's redaction rule:
-/// - a sender from the target sender's domain may redact the event;
+/// - (v3+) a sender from the target sender's domain may redact the event;
 /// - a sender whose power level is at least the `redact` level may redact
 ///   others' events;
 /// - room versions 1–2 additionally allow a redaction whose `redacts` target
