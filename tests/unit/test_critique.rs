@@ -866,6 +866,42 @@ fn test_anomaly_22_happynewyear_topological_backdating() {
     );
 }
 
+/// Second negative control, valid Room v12 (creator omitted from `users`).
+/// Two equal-tier moderators (PL 90) race: `@defender` promotes Bob to 90 (so
+/// `@attacker` can no longer ban him) while `@attacker` bans Bob on a branch
+/// forked before the promotion. One might expect `origin_server_ts` to decide
+/// this tie, so a backdated ban would win. It does not: a spec-valid ban cites
+/// the target's join (`$bob_join`) in `auth_events`, and that join's sender is
+/// lower power than the banner, so the Kahn phase pops it only after every
+/// ready PL-90 event, including the promotion. The ban is gated behind a
+/// lower-power auth ancestor and never reaches the timestamp tie-break against
+/// the promotion, whatever `origin_server_ts` says. Fold-order inversion via
+/// timestamps therefore needs two events that become ready together (the
+/// `join_rules` witness in fixture 24), not a ban against a promotion.
+#[test]
+fn test_anomaly_25_equal_pl_ban_is_gated_behind_target_join() {
+    let (events, _map) = load_pathology_fixture("25_equal_pl_ban_gated_behind_target_join.jsonl");
+    for ban_ts in [1007u64, 2005] {
+        let mut v = events.clone();
+        for e in &mut v {
+            if e.event_id == "$attacker_ban_bob" {
+                e.origin_server_ts = ban_ts;
+            }
+        }
+        let m = to_event_map(&v);
+        let resolved = resolve_full(&v, StateResVersion::V2_1);
+        assert_eq!(
+            get_membership(&resolved, &m, "@bob:example.com"),
+            "join",
+            "ban at ts {ban_ts}: the promotion runs first and the ban fails auth"
+        );
+        assert_eq!(
+            resolved.get(&("m.room.power_levels".to_string(), String::new())),
+            Some(&"$promote_bob".to_string()),
+        );
+    }
+}
+
 /// Minimal abstract witness for a non-backfillable `m.room.redaction` whose
 /// `prev_event` (Bob's join) is missing. The visible merge is a dangling
 /// extremity: one head is the absent `$bob_join_dangling`, so resolving the
