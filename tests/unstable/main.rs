@@ -19,3 +19,4 @@ mod test_merkle;
 mod test_proofs;
 mod test_room_version_rules;
 mod test_semilattice;
+mod test_transport;
