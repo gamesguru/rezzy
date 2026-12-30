@@ -83,7 +83,8 @@ pub struct Args {
     /// Suppress informational and warning messages.
     pub quiet: bool,
 
-    /// Force per-head state computation over the locally available DAG.
+    /// Force per-head state computation over the locally available DAG, even if
+    /// events are missing. A complete history is resolved this way by default.
     pub exact: bool,
 
     /// Resolve the state before this event instead of all heads.
@@ -214,7 +215,8 @@ pub fn cli_command() -> clap::Command {
                 .short('f')
                 .long("format")
                 .value_parser(clap::builder::EnumValueParser::<OutputFormat>::new())
-                .default_value("default"),
+                .default_value("default")
+                .help("Output format. resolve-state/default/summary/events/federation use resolved, authorization-filtered state; hamt/deltas/timeline/timeline-chronological walk the raw input history"),
         )
         .arg(
             clap::Arg::new("debug")
@@ -231,7 +233,7 @@ pub fn cli_command() -> clap::Command {
             clap::Arg::new("exact")
                 .long("exact")
                 .help(
-                    "Compute every head's state from its local prev_events ancestry (slow on merged rooms)",
+                    "Resolve exactly (already the default for a complete history); requires complete reachable history and errors if events are missing",
                 )
                 .action(clap::ArgAction::SetTrue),
         )
@@ -477,7 +479,11 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
                     }
                 }
                 if ev.event_type == "m.room.create" {
-                    creator_user_id.clone_from(&ev.sender);
+                    let rules = rezzy::unstable::room_versions::lookup_any(&syntactic_room_version)
+                        .map_or_else(rezzy::basespec::room_versions::v1_default_rules, |spec| {
+                            &spec.rules
+                        });
+                    rezzy::EventLike::room_creator(&ev, rules).clone_into(&mut creator_user_id);
                     room_version = ev
                         .content
                         .get("room_version")
@@ -577,6 +583,29 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         heads = at_heads;
     }
 
+    let history_roots: Vec<&str> = args.at.as_deref().map_or_else(
+        || heads.iter().map(String::as_str).collect(),
+        |target| vec![target],
+    );
+    let history_complete = utils::history_is_complete(&history_roots, &events_map);
+    let use_exact = args.exact || history_complete;
+    if args.exact && !history_complete {
+        return Err(error::AppError::new(
+            error::ErrorCode::IncompleteHistory,
+            String::from(
+                "--exact requires complete reachable history: some prev_events or auth_events are missing or the history is truncated; omit --exact to use approximate resolution with a warning",
+            ),
+        ));
+    }
+    if args.debug && history_complete && !args.exact {
+        eprintln!("[DEBUG] reachable history is complete; using exact state resolution");
+    }
+    if !use_exact && !args.quiet {
+        eprintln!(
+            "[WARN] reachable history is incomplete; using approximate state resolution, results may be incorrect"
+        );
+    }
+
     if !args.quiet {
         let room_label = args.room.as_deref().unwrap_or("<local-input>");
         let room_version_label = room_version.as_deref().unwrap_or("1");
@@ -647,7 +676,28 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     // Resolution time includes partitioning the state maps, as it did when
     // partitioning happened inside the resolver.
     let resolve_start = Instant::now();
-    let (unconflicted_state, conflicted_state_set) = {
+    let complete_state = if history_complete {
+        if !args.quiet {
+            eprintln!("[progress] resolving complete history...");
+        }
+        let rules = rezzy::unstable::room_versions::lookup_any(&syntactic_room_version)
+            .map_or_else(rezzy::basespec::room_versions::v1_default_rules, |spec| {
+                &spec.rules
+            });
+        let creator = utils::create_event_behind(&heads, &events_map)
+            .map(|create| rezzy::EventLike::room_creator(create, rules).to_owned())
+            .unwrap_or_default();
+        utils::apply_bootstrap_power_levels(&mut events_map, &creator);
+        utils::with_selected_rules!(selection.rules, rules =>
+            utils::resolve_complete_history_with_rules(rules, &heads, &events_map, version)
+        )
+        .map(|state| (state, resolve_start.elapsed()))
+    } else {
+        None
+    };
+    let (unconflicted_state, conflicted_state_set) = if complete_state.is_some() {
+        (utils::ResolvedState::new(), Vec::new())
+    } else {
         if !args.quiet {
             eprintln!("[progress] building state maps...");
         }
@@ -658,7 +708,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
                 &heads,
                 &events_map,
                 version,
-                args.exact,
+                use_exact,
                 true,
                 args.debug,
             )
@@ -669,7 +719,8 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         m
     };
 
-    if version != rezzy::StateResVersion::V2_1 {
+    // A complete history already has each sender's own bootstrap power.
+    if complete_state.is_none() && version != rezzy::StateResVersion::V2_1 {
         apply_global_power_levels(&mut events_map, &creator_user_id, version);
     }
 
@@ -685,7 +736,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         g
     };
 
-    let (final_state_map, duration) = {
+    let (final_state_map, duration) = complete_state.unwrap_or_else(|| {
         if !args.quiet {
             eprintln!("[progress] resolving state...");
         }
@@ -710,7 +761,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             );
         }
         r
-    };
+    });
 
     let resolved_state_list: Vec<String> = final_state_map.values().cloned().collect();
     let mut auth_chain_bitmap = rezzy::bitmap::Bitmap::new();
@@ -1022,9 +1073,9 @@ mod tests {
         let fixture = write_fixture(
             r#"{"events":[
                 {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@a:example.org","depth":1,"content":{"room_version":"10","creator":"@a:example.org"},"prev_events":[],"auth_events":[]},
-                {"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@a:example.org","depth":2,"content":{"users":{"@a:example.org":100}},"prev_events":["$create"],"auth_events":["$create"]},
-                {"event_id":"$join","type":"m.room.member","state_key":"@a:example.org","sender":"@a:example.org","depth":3,"content":{"membership":"join"},"prev_events":["$pl"],"auth_events":["$create","$pl"]},
-                {"event_id":"$leave","type":"m.room.member","state_key":"@a:example.org","sender":"@a:example.org","depth":4,"content":{"membership":"leave"},"prev_events":["$join"],"auth_events":["$create","$pl","$join"]},
+                {"event_id":"$join","type":"m.room.member","state_key":"@a:example.org","sender":"@a:example.org","depth":2,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]},
+                {"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@a:example.org","depth":3,"content":{"users":{"@a:example.org":100}},"prev_events":["$join"],"auth_events":["$create","$join"]},
+                {"event_id":"$leave","type":"m.room.member","state_key":"@a:example.org","sender":"@a:example.org","depth":4,"content":{"membership":"leave"},"prev_events":["$pl"],"auth_events":["$create","$pl","$join"]},
                 {"event_id":"$msg","type":"m.room.message","sender":"@a:example.org","depth":5,"content":{"body":"hi","msgtype":"m.text"},"prev_events":["$leave"],"auth_events":["$create","$pl","$leave"]}
             ]}"#,
         );

@@ -1315,9 +1315,8 @@ where
         insert_subgraph_events(subgraph, &auth_context, &mut conflicted_events);
     }
 
-    // Merge conflicted events into auth_context so that
-    // `route_msc4297_ancestral_power_events` (and `compute_local_auth`) can
-    // BFS through them — matching the non-lazy `resolve_state_maps` where
+    // Merge conflicted events into auth_context so that `compute_local_auth`
+    // can BFS through them — matching the non-lazy `resolve_state_maps` where
     // `event_context` includes all events.
     for (id, ev) in &conflicted_events {
         auth_context.entry(id.clone()).or_insert_with(|| ev.clone());
@@ -1408,6 +1407,7 @@ mod tests {
             alloc::vec!["$create".into()],
             1,
         );
+        ev.prev_events = alloc::vec!["$create".into()];
         ev.content = crate::json!({"membership": "join"});
         ev
     }

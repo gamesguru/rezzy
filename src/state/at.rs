@@ -689,7 +689,25 @@ where
         &self,
         on_target_resolved: impl FnMut(Id, SharedState<Id, K>) -> Result<(), E>,
     ) -> Result<(), StateComputationError<E>> {
-        self.with_pipeline_run(|run| run.run_plain(on_target_resolved))
+        self.try_compute_admitting(|_, _| true, on_target_resolved)
+    }
+
+    /// Like [`StreamingInputs::try_compute`], but `admit` decides whether each
+    /// event may change the state, given the state before it.
+    ///
+    /// The other entry points trust the caller to have set
+    /// [`LeanEvent::rejected`]. Use this one for events that nobody has
+    /// authorized yet. Every event is offered once, after all of its
+    /// predecessors in the graph.
+    ///
+    /// # Errors
+    /// Same as [`StreamingInputs::try_compute`].
+    pub fn try_compute_admitting<E>(
+        &self,
+        admit: impl FnMut(&LeanEvent<Id, C, K>, &SharedState<Id, K>) -> bool,
+        on_target_resolved: impl FnMut(Id, SharedState<Id, K>) -> Result<(), E>,
+    ) -> Result<(), StateComputationError<E>> {
+        self.with_pipeline_run(|run| run.run_plain(admit, on_target_resolved))
     }
 
     /// The optimized sibling of [`StreamingInputs::try_compute`].
@@ -1363,6 +1381,7 @@ where
     /// and yields the target states as they are completed.
     fn run_plain<E>(
         self,
+        mut admit: impl FnMut(&LeanEvent<Id, C, K>, &SharedState<Id, K>) -> bool,
         mut on_target: impl FnMut(Id, SharedState<Id, K>) -> Result<(), E>,
     ) -> Result<(), StateComputationError<E>> {
         let mut exec = prepare_execution::<Id, C, S, K, SharedState<Id, K>, E, R>(self)?;
@@ -1371,7 +1390,9 @@ where
             let (ev, prev_states) = exec.finalized_parents(idx);
             let mut state_before: SharedState<Id, K> =
                 resolve_merged_parent_states(&prev_states, &mut exec.merge_ctx());
-            record_own_state(&mut state_before, ev);
+            if admit(ev, &state_before) {
+                record_own_state(&mut state_before, ev);
+            }
 
             if exec.is_target[idx] {
                 let id = exec.index.items()[idx].clone();
@@ -1695,6 +1716,20 @@ where
     for id_val in &conflicted_state_set {
         if let Some(event) = events_map.get(id_val) {
             conflicted_events.insert(id_val.clone(), event.clone());
+        }
+    }
+
+    // V2.1+ also resolves the conflicted subgraph (MSC4297).
+    if R::includes_msc4297_conflicted_subgraph(ctx.version) {
+        let conflicted_ids: Vec<_> = conflicted_state_set.iter().cloned().collect();
+        let subgraph = crate::resolve::subgraph::conflicted_subgraph_ids::<R, _, _, _, _>(
+            events_map,
+            &conflicted_ids,
+        );
+        for id in subgraph {
+            if let Some(event) = events_map.get(&id) {
+                conflicted_events.insert(id, event.clone());
+            }
         }
     }
 

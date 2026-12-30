@@ -1803,7 +1803,7 @@ mod tests {
             state_key: Some(String::new()),
             sender: "@admin:x".into(),
             content: rezzy::json!({
-                "users": { "@admin:x": 100, "@bob:x": 0, "@mallory:x": 0 },
+                "users": { "@admin:x": 100, "@bob:x": 0, "@mallory:y": 0 },
                 "redact": 50
             }),
             ..Default::default()
@@ -1819,7 +1819,7 @@ mod tests {
         let mallory_redact: LeanEvent = LeanEvent {
             event_id: "$r_mal".into(),
             event_type: "m.room.redaction".into(),
-            sender: "@mallory:x".into(),
+            sender: "@mallory:y".into(),
             origin_server_ts: 11,
             content: rezzy::json!({ "redacts": "$msg" }),
             ..Default::default()
@@ -1880,7 +1880,7 @@ mod tests {
             depth,
             origin_server_ts: ts,
             content: rezzy::json!({
-                "users": { "@admin:x": 100, "@bob:x": 0, "@mallory:x": mallory },
+                "users": { "@admin:x": 100, "@bob:x": 0, "@mallory:y": mallory },
                 "redact": 50
             }),
             ..Default::default()
@@ -1912,7 +1912,7 @@ mod tests {
         let redact: LeanEvent = LeanEvent {
             event_id: "$redact".into(),
             event_type: "m.room.redaction".into(),
-            sender: "@mallory:x".into(),
+            sender: "@mallory:y".into(),
             prev_events: vec!["$msg".into()],
             auth_events: vec!["$create".into(), "$join_mallory".into(), "$pl0".into()],
             depth: 9,
@@ -1927,7 +1927,7 @@ mod tests {
             member("$join_bob", "@bob:x", "$pl0", &["$create", "$pl0"], 4),
             member(
                 "$join_mallory",
-                "@mallory:x",
+                "@mallory:y",
                 "$join_bob",
                 &["$create", "$pl0"],
                 5,

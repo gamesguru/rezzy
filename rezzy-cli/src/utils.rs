@@ -339,6 +339,68 @@ pub fn summarize_gaps<S: std::hash::BuildHasher>(
     )
 }
 
+/// Whether every event reachable from `roots` through `prev_events` and
+/// `auth_events` is present in `events_map`, back to the create event.
+///
+/// An event with no `prev_events` that is not `m.room.create` marks a cut: the
+/// input was truncated there, or it came from an API that omits the field.
+/// Nothing is named as missing, but the state before that event is unknown.
+///
+/// Only the history reachable from the supplied roots is checked, so an
+/// unrelated incomplete branch does not make a complete query incomplete.
+#[must_use]
+pub fn history_is_complete<'a, S: std::hash::BuildHasher>(
+    roots: &[&'a str],
+    events_map: &'a HashMap<String, LeanEvent, S>,
+) -> bool {
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    let mut stack: Vec<&'a str> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(event) = events_map.get(id) else {
+            return false;
+        };
+        if event.prev_events.is_empty() && event.event_type != M_ROOM_CREATE {
+            return false;
+        }
+        for referenced in event.prev_events.iter().chain(&event.auth_events) {
+            if seen.contains(referenced.as_str()) {
+                continue;
+            }
+            if !events_map.contains_key(referenced.as_str()) {
+                return false;
+            }
+            stack.push(referenced.as_str());
+        }
+    }
+    true
+}
+
+/// The create event at the start of the history behind `heads`.
+///
+/// The input may hold other create events, such as one from another room, so
+/// this follows `prev_events` instead of searching the whole map.
+#[must_use]
+pub fn create_event_behind<'a, S: std::hash::BuildHasher>(
+    heads: &'a [String],
+    events_map: EventsMap<'a, S>,
+) -> Option<&'a LeanEvent> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = heads.iter().map(String::as_str).collect();
+    while let Some(id) = stack.pop() {
+        let Some(event) = events_map.get(id).filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        if event.event_type == M_ROOM_CREATE {
+            return Some(event);
+        }
+        stack.extend(event.prev_events.iter().map(String::as_str));
+    }
+    None
+}
+
 /// Computes an FNV-1a hash of `StateEntries`.
 #[must_use]
 pub fn compute_state_hash(state: &SharedState<String, String>) -> String {
@@ -696,21 +758,10 @@ pub fn partition_state_maps_with_rules<
         // `compute_state_at` per head re-walked and re-resolved the whole DAG
         // for each head (468 heads × 82k events took over 12 minutes on a
         // merged room).
-        let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
-        let mut states: Vec<SharedState> = Vec::with_capacity(head_refs.len());
         // A cyclic graph is detected by the caller's own `order.len() != n`
         // check, so a cycle error here is warned about but not fatal.
-        let traversal = rezzy::StreamingInputs::with_rules(
-            rules,
-            &head_refs,
-            events_map,
-            version,
-            &String::new(),
-        )
-        .try_compute(|_, state| -> Result<(), core::convert::Infallible> {
-            states.push(state);
-            Ok(())
-        });
+        let (states, traversal) =
+            states_after_heads(rules, heads, events_map, version, |_, _| true);
         if let Err(err) = traversal {
             eprintln!("[WARN] state-at-event traversal ended early: {err}");
         }
@@ -718,7 +769,7 @@ pub fn partition_state_maps_with_rules<
             rezzy::partition_state_maps(states.iter().map(SharedState::iter), states.len());
         if debug {
             eprintln!(
-                "[DEBUG] Used state-at-event partitioning (--exact, cyclic, or very large graph)"
+                "[DEBUG] Used state-at-event partitioning (--exact, complete history, cyclic, or very large graph)"
             );
         }
         return (unconflicted, conflicted);
@@ -862,6 +913,252 @@ pub fn partition_state_maps_with_rules<
 
 /// Resolved state: `(type, state_key)` to event ID.
 pub type ResolvedState = SharedState<String, String>;
+
+/// The error a state traversal over the local DAG can end with.
+type TraversalError = rezzy::StateComputationError<core::convert::Infallible>;
+
+/// The state after each of `heads`, in one shared pass, and how the pass ended.
+/// Heads absent from `events_map` are skipped. `admit` decides whether an event
+/// may change the state before it.
+fn states_after_heads<R: rezzy::basespec::rules::Rules, S: std::hash::BuildHasher>(
+    rules: R,
+    heads: &[String],
+    events_map: EventsMap<'_, S>,
+    version: StateResVersion,
+    admit: impl FnMut(&LeanEvent, &ResolvedState) -> bool,
+) -> (Vec<ResolvedState>, Result<(), TraversalError>) {
+    let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
+    let mut states = Vec::with_capacity(head_refs.len());
+    let traversal =
+        rezzy::StreamingInputs::with_rules(rules, &head_refs, events_map, version, &String::new())
+            .try_compute_admitting(admit, |_, state| {
+                states.push(state);
+                Ok(())
+            });
+    (states, traversal)
+}
+
+/// The state that an event is authorized against, plus the create event, which
+/// v12 events do not cite.
+struct AuthView<'a, F> {
+    lookup: F,
+    create: Option<&'a LeanEvent>,
+}
+
+impl<'a, F> rezzy::auth::StateProvider<String, rezzy::JsonValue, LeanEvent> for AuthView<'a, F>
+where
+    F: Fn(&str, &str) -> Option<&'a LeanEvent>,
+{
+    fn get_event(&self, event_type: &str, state_key: &str) -> Option<&LeanEvent> {
+        (self.lookup)(event_type, state_key).or_else(|| {
+            self.create
+                .filter(|_| event_type == M_ROOM_CREATE && state_key.is_empty())
+        })
+    }
+}
+
+/// Finds the events of a complete history that a server would reject on
+/// receipt: those not allowed by their own `auth_events` or by the state before
+/// them, and those that cite a rejected event.
+struct Authorizer<'a, R, S> {
+    events_map: EventsMap<'a, S>,
+    version: StateResVersion,
+    create: Option<&'a LeanEvent>,
+    rules: core::marker::PhantomData<R>,
+    rejected: std::collections::HashSet<&'a str>,
+}
+
+impl<'a, R: rezzy::basespec::rules::Rules, S: std::hash::BuildHasher> Authorizer<'a, R, S> {
+    /// Checks every event reachable from `heads` against its own `auth_events`,
+    /// cited events first.
+    fn new(heads: &'a [String], events_map: EventsMap<'a, S>, version: StateResVersion) -> Self {
+        let mut this = Self {
+            events_map,
+            version,
+            rules: core::marker::PhantomData,
+            create: create_event_behind(heads, events_map),
+            rejected: std::collections::HashSet::new(),
+        };
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // `true` means that the event's `auth_events` have been checked.
+        let mut stack: Vec<(&str, bool)> = Vec::new();
+        let mut pending: Vec<&str> = heads.iter().map(String::as_str).collect();
+        while let Some(root) = pending.pop() {
+            stack.push((root, false));
+            while let Some((id, cited_done)) = stack.pop() {
+                let Some(event) = events_map.get(id) else {
+                    continue;
+                };
+                if cited_done {
+                    if !this.passes_own_auth_events(event) {
+                        this.rejected.insert(event.event_id.as_str());
+                    }
+                } else if seen.insert(id) {
+                    pending.extend(event.prev_events.iter().map(String::as_str));
+                    stack.push((id, true));
+                    stack.extend(
+                        event
+                            .auth_events
+                            .iter()
+                            .map(|cited| (cited.as_str(), false)),
+                    );
+                }
+            }
+        }
+        this
+    }
+
+    fn passes(
+        &self,
+        event: &LeanEvent,
+        view: &AuthView<'a, impl Fn(&str, &str) -> Option<&'a LeanEvent>>,
+    ) -> bool {
+        rezzy::auth::check_auth_with_overlays_with_rules::<R, _>(
+            event,
+            view,
+            self.version,
+            None,
+            R::implemented_overlays(),
+        )
+        .is_ok()
+    }
+
+    /// Whether `event` cites each state it needs at most once and nothing else,
+    /// including the create event where the room version wants it.
+    fn cites_the_right_states(&self, event: &LeanEvent) -> bool {
+        if event.event_type == M_ROOM_CREATE {
+            return true;
+        }
+        let room_version = self
+            .create
+            .and_then(|create| rezzy::EventContent::get_room_version(&create.content))
+            .unwrap_or("1");
+        let mut needed = rezzy::auth::auth_types_for_event_like_with_rules::<R, _>(
+            event,
+            self.version,
+            room_version,
+        );
+        needed.sort_unstable();
+        needed.dedup();
+        event
+            .auth_events
+            .iter()
+            .filter_map(|id| self.events_map.get(id))
+            .all(|auth| {
+                let key = (auth.event_type.as_str(), auth.state_key.as_deref());
+                needed
+                    .iter()
+                    .position(|&(event_type, state_key)| (event_type, Some(state_key)) == key)
+                    .map(|found| needed.swap_remove(found))
+                    .is_some()
+            })
+            && !needed.contains(&(M_ROOM_CREATE, ""))
+    }
+
+    fn passes_own_auth_events(&self, event: &'a LeanEvent) -> bool {
+        let cited = || {
+            event
+                .auth_events
+                .iter()
+                .filter_map(|id| self.events_map.get(id))
+        };
+        // Versions whose `auth_events` hold something else skip the list check.
+        let list_ok =
+            R::validate_auth_context(|| self.cites_the_right_states(event).then_some(()).ok_or(()))
+                .is_ok();
+        list_ok
+            && !cited().any(|auth| self.rejected.contains(auth.event_id.as_str()))
+            && self.passes(
+                event,
+                &AuthView {
+                    lookup: |event_type: &str, state_key: &str| {
+                        cited().find(|auth| {
+                            auth.event_type == event_type
+                                && auth.state_key.as_deref() == Some(state_key)
+                        })
+                    },
+                    create: self.create,
+                },
+            )
+    }
+
+    /// Whether `event` may change `before`, the state before it.
+    fn admits(&mut self, event: &LeanEvent, before: &ResolvedState) -> bool {
+        let Some(event) = self.events_map.get(&event.event_id) else {
+            return false;
+        };
+        let events_map = self.events_map;
+        let allowed = !self.rejected.contains(event.event_id.as_str())
+            && !event
+                .auth_events
+                .iter()
+                .any(|id| self.rejected.contains(id.as_str()))
+            && self.passes(
+                event,
+                &AuthView {
+                    lookup: |event_type: &str, state_key: &str| {
+                        before
+                            .get(&(EventType::from(event_type), state_key.to_owned()))
+                            .and_then(|id| events_map.get(id))
+                    },
+                    create: None,
+                },
+            );
+        if !allowed {
+            self.rejected.insert(event.event_id.as_str());
+        }
+        allowed
+    }
+}
+
+/// Resolve the state after `heads` when their history is complete, or `None`
+/// if the traversal cannot finish (for example, because of a cycle).
+///
+/// This resolves the states at the heads, as the spec does for an event that
+/// cites them as `prev_events`. [`resolve_partitioned_state_with_rules`] takes
+/// the auth difference from the head events' own auth chains instead, which can
+/// add events to the difference between the states or leave some out.
+///
+/// An event that a server would reject on receipt changes nothing: one that is
+/// not allowed by its own `auth_events` or by the state before it, or that cites
+/// a rejected event.
+///
+/// # Panics
+///
+/// Panics if a needed event is absent; check [`history_is_complete`] first.
+#[must_use]
+pub fn resolve_complete_history_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S: std::hash::BuildHasher,
+>(
+    rules: R,
+    heads: &[String],
+    events_map: EventsMap<'_, S>,
+    version: StateResVersion,
+) -> Option<ResolvedState> {
+    let mut authorizer = Authorizer::<R, S>::new(heads, events_map, version);
+    let (mut states, traversal) =
+        states_after_heads(rules, heads, events_map, version, |event, before| {
+            authorizer.admits(event, before)
+        });
+    traversal.ok()?;
+    if states.len() < 2 {
+        return Some(states.pop().unwrap_or_default());
+    }
+    let states: Vec<SharedStateMap> = states.into_iter().map(std::sync::Arc::new).collect();
+    let reachability =
+        rezzy::resolve::reachability::RangePrefilterReachability::<String>::build(events_map);
+    let mut caches = rezzy::ForkResolveCaches::<String, rezzy::JsonValue>::new(version);
+    let resolved = resolve_parent_states_with_rules(
+        rules,
+        &states,
+        events_map,
+        version,
+        &reachability,
+        &mut caches,
+    );
+    Some(resolved.as_ref().clone())
+}
 
 /// Resolve parent states for a set of events.
 ///
@@ -1077,6 +1374,24 @@ pub fn resolve_partitioned_state_with_rules<
     (final_state_map, duration)
 }
 
+/// Give each event the sender power that applies when it cites no power levels:
+/// 100 for the room creator and 0 for everyone else.
+///
+/// Sorting reads this value only for events without `m.room.power_levels` in
+/// their `auth_events`, such as the first power levels themselves.
+pub fn apply_bootstrap_power_levels<S: std::hash::BuildHasher>(
+    events_map: &mut HashMap<String, LeanEvent, S>,
+    creator_user_id: &str,
+) {
+    for event in events_map.values_mut() {
+        event.power_level = if event.sender == creator_user_id {
+            100
+        } else {
+            0
+        };
+    }
+}
+
 /// Apply global power levels to the state.
 pub fn apply_global_power_levels<S: std::hash::BuildHasher>(
     events_map: &mut HashMap<String, LeanEvent, S>,
@@ -1223,6 +1538,35 @@ mod tests {
 
     fn events_with(extra: &str) -> HashMap<String, LeanEvent> {
         map_from_jsonl(&format!("{CREATE_AND_JOIN}{extra}"))
+    }
+
+    #[test]
+    fn history_is_complete_checks_only_reachable_events() {
+        let events = events_with(
+            r#"{"event_id":"C","type":"m.room.message","sender":"@x:x","depth":3,"prev_events":["MISSING_PREV"],"auth_events":["A"]}
+{"event_id":"D","type":"m.room.message","sender":"@x:x","depth":4,"prev_events":["B"],"auth_events":["A","MISSING_AUTH"]}"#,
+        );
+
+        assert!(history_is_complete(&["A"], &events));
+        assert!(history_is_complete(&["B"], &events));
+        assert!(!history_is_complete(&["C"], &events));
+        assert!(!history_is_complete(&["D"], &events));
+        assert!(!history_is_complete(&["MISSING_ROOT"], &events));
+    }
+
+    /// Nothing is reported missing when an export cuts `prev_events` off, but
+    /// the state before the cut is still unknown.
+    #[test]
+    fn history_is_complete_only_if_it_starts_at_the_create_event() {
+        let events = events_with(
+            r#"{"event_id":"CUT","type":"m.room.message","sender":"@x:x","depth":9,"prev_events":[],"auth_events":["A"]}
+{"event_id":"AFTER","type":"m.room.message","sender":"@x:x","depth":10,"prev_events":["CUT"],"auth_events":["A"]}"#,
+        );
+
+        assert!(history_is_complete(&["B"], &events));
+        assert!(!history_is_complete(&["CUT"], &events));
+        assert!(!history_is_complete(&["AFTER"], &events));
+        assert!(!history_is_complete(&["B", "AFTER"], &events));
     }
 
     #[test]

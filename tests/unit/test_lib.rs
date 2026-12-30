@@ -2942,36 +2942,36 @@ fn test_types_validate_syntactic_create_rules() {
     // Rule 1.3: m.room.create must not declare an unrecognised content.room_version.
     ev.content = rezzy::json!({ "room_version": "999", "creator": "@alice:example.com" });
     assert_eq!(
-        ev.validate_syntactic("11"),
+        ev.validate_syntactic("10"),
         Err("m.room.create content.room_version is not a recognised room version")
     );
-    ev.content = rezzy::json!({ "room_version": "11", "creator": "@alice:example.com" });
-    assert!(ev.validate_syntactic("11").is_ok());
+    ev.content = rezzy::json!({ "room_version": "10", "creator": "@alice:example.com" });
+    assert!(ev.validate_syntactic("10").is_ok());
     ev.content = rezzy::json!({ "creator": "@alice:example.com" });
     assert!(
-        ev.validate_syntactic("11").is_ok(),
+        ev.validate_syntactic("10").is_ok(),
         "absent room_version defaults to \"1\" per spec, not rejected"
     );
 
-    // Rule 1.4 (pre-v12): m.room.create must have a `creator` property.
-    ev.content = rezzy::json!({});
+    // Rule 1.4 (v1-v10): m.room.create must have a `creator` property.
+    ev.content = rezzy::json!({ "room_version": "10" });
     assert_eq!(
-        ev.validate_syntactic("11"),
+        ev.validate_syntactic("10"),
         Err("m.room.create content must have a 'creator' property")
     );
-    ev.content = rezzy::json!({ "creator": "not-a-mxid" });
+    ev.content = rezzy::json!({ "room_version": "10", "creator": "not-a-mxid" });
     assert_eq!(
-        ev.validate_syntactic("11"),
+        ev.validate_syntactic("10"),
         Err("m.room.create content.creator must be a valid MXID string")
     );
-    ev.content = rezzy::json!({ "creator": "@alice:example.com" });
-    assert!(ev.validate_syntactic("11").is_ok());
+    ev.content = rezzy::json!({ "room_version": "10", "creator": "@alice:example.com" });
+    assert!(ev.validate_syntactic("10").is_ok());
 
     // A creator using the compatibility grammar is accepted with a warning,
     // matching the MUST-accept rule for historical user IDs in room events.
-    ev.content = rezzy::json!({ "creator": "@Alice:example.com" });
+    ev.content = rezzy::json!({ "room_version": "10", "creator": "@Alice:example.com" });
     let outcome = ev
-        .validate_syntactic("11")
+        .validate_syntactic("10")
         .expect("compatibility creator must be accepted, not rejected");
     assert_eq!(
         outcome.warnings,
@@ -2980,6 +2980,19 @@ fn test_types_validate_syntactic_create_rules() {
             field: "creator",
             mxid: "@Alice:example.com".to_string(),
         }]
+    );
+
+    // MSC2175 (v11): `creator` is no longer required or checked; the create
+    // sender is the primary creator.
+    ev.content = rezzy::json!({ "room_version": "11" });
+    assert!(
+        ev.validate_syntactic("11").is_ok(),
+        "v11 must not require content.creator"
+    );
+    ev.content = rezzy::json!({ "room_version": "11", "creator": "not-a-mxid" });
+    assert!(
+        ev.validate_syntactic("11").is_ok(),
+        "v11 content.creator has no meaning, so it is not validated"
     );
 
     // Rule 1.4 (v12+): `creator` is no longer required, and
@@ -4480,9 +4493,9 @@ fn test_deltas_supplemental_power_event_from_auth_context() {
 {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{"room_version":"12"},"prev_events":[],"auth_events":[]}
 {"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
 {"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:x.com","sender":"@bob:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
-{"event_id":"$pl_ancestor","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"users":{"@alice:x.com":100,"@bob:x.com":50}},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
-{"event_id":"$pl_alice","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":3,"origin_server_ts":2000,"content":{"users":{"@alice:x.com":100,"@bob:x.com":0}},"prev_events":["$pl_ancestor"],"auth_events":["$create","$alice_join","$pl_ancestor"]}
-{"event_id":"$pl_bob","type":"m.room.power_levels","state_key":"","sender":"@bob:x.com","depth":3,"origin_server_ts":3000,"content":{"users":{"@alice:x.com":100,"@bob:x.com":100}},"prev_events":["$pl_ancestor"],"auth_events":["$create","$bob_join","$pl_ancestor"]}
+{"event_id":"$pl_ancestor","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"users":{"@bob:x.com":50}},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
+{"event_id":"$pl_alice","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":3,"origin_server_ts":2000,"content":{"users":{"@bob:x.com":0}},"prev_events":["$pl_ancestor"],"auth_events":["$create","$alice_join","$pl_ancestor"]}
+{"event_id":"$pl_bob","type":"m.room.power_levels","state_key":"","sender":"@bob:x.com","depth":3,"origin_server_ts":3000,"content":{"users":{"@bob:x.com":100}},"prev_events":["$pl_ancestor"],"auth_events":["$create","$bob_join","$pl_ancestor"]}
     "#,
     );
 

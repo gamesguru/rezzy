@@ -67,6 +67,8 @@ pub enum ErrorCode {
     NoHeads,
     /// The event named by `--at` is not present in the loaded input.
     UnknownTargetEvent,
+    /// `--exact` was requested for a history with missing or truncated events.
+    IncompleteHistory,
 }
 
 impl ErrorCode {
@@ -95,6 +97,7 @@ impl ErrorCode {
             Self::SigningKey => "E017_SIGNING_KEY",
             Self::NoHeads => "E019_NO_HEADS",
             Self::UnknownTargetEvent => "E020_UNKNOWN_TARGET_EVENT",
+            Self::IncompleteHistory => "E021_INCOMPLETE_HISTORY",
         }
     }
 }
@@ -204,6 +207,10 @@ mod tests {
         assert_eq!(ErrorCode::InvalidHeadType.code(), "E013_INVALID_HEAD_TYPE");
         assert_eq!(ErrorCode::NetworkError.code(), "E014_NETWORK_ERROR");
         assert_eq!(ErrorCode::AggregateStale.code(), "E015_AGGREGATE_STALE");
+        assert_eq!(
+            ErrorCode::IncompleteHistory.code(),
+            "E021_INCOMPLETE_HISTORY"
+        );
     }
 
     #[test]

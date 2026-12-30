@@ -846,7 +846,8 @@ fn test_iterative_auth_chain() {
         "@alice:example.com",
         json!({"room_version": "12"}),
     );
-    let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
+    let mut join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
+    join.prev_events = vec!["$create".into()];
     let mut msg = make_event(
         "$msg",
         "m.room.message",
@@ -936,7 +937,8 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
     );
     // create.room_id stays None -- caller never populated it for this event.
 
-    let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
+    let mut join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
+    join.prev_events = vec!["$create".into()];
     // join.room_id also stays None -- untagged, e.g. leaked in without ever
     // going through trusted ingest-time room_id assignment for this room.
 
@@ -986,12 +988,13 @@ fn test_iterative_auth_chain_room_id_none_on_citing_side_is_never_checked() {
     // spec/rooms/v12.txt:98, which checks every non-create V2.1+ event's
     // room_id against the real accepted create -- an unrelated rejection
     // this test isn't about.)
-    let alice_join = make_member(
+    let mut alice_join = make_member(
         "$alice_join",
         "@alice:example.com",
         "@alice:example.com",
         "join",
     );
+    alice_join.prev_events = vec!["$create".into()];
     let mut foreign_pl = make_event(
         "$foreign_pl",
         "m.room.power_levels",
@@ -1031,7 +1034,7 @@ fn test_auth_chain_rejects_unauthorized() {
         r#"
 {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{"room_version":"12"},"prev_events":[],"auth_events":[]}
 {"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":[]}
-{"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"ban":50,"users":{"@alice:x.com":100}},"prev_events":["$alice_join"],"auth_events":["$alice_join"]}
+{"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"ban":50},"prev_events":["$alice_join"],"auth_events":["$alice_join"]}
 {"event_id":"$ban_bob","type":"m.room.member","state_key":"@bob:x.com","sender":"@alice:x.com","depth":3,"origin_server_ts":1003,"content":{"membership":"ban"},"prev_events":["$pl"],"auth_events":["$alice_join","$pl"]}
 {"event_id":"$bob_msg","type":"m.room.message","sender":"@bob:x.com","depth":4,"origin_server_ts":1004,"content":{"body":"I am banned"},"prev_events":["$ban_bob"],"auth_events":["$ban_bob","$pl"]}
     "#,
@@ -1702,6 +1705,245 @@ fn test_v1_v11_missing_pl_event_creator_fallback() {
             })
         ),
         "Normal user should have PL 0 and be rejected: {res:?}"
+    );
+}
+
+/// MSC2175: in v11 the create sender is the primary creator, regardless of the
+/// raw `content.creator` field. Content redaction still preserves that field.
+#[test]
+fn test_v11_creator_is_sender_not_content_creator() {
+    let content = json!({
+        "room_version": "11",
+        "creator": "@mallory:example.org",
+        "preserved": "value"
+    });
+    let create = make_room_create("$create", "@alice:example.org", content.clone());
+    assert!(
+        create.validate_syntactic("11").is_ok(),
+        "v11 create must not require content.creator"
+    );
+
+    let mut state = RoomState::new();
+    insert_event(&mut state, M_ROOM_CREATE, "", create.clone());
+    insert_join(&mut state, "$join_alice", "@alice:example.org");
+    insert_join(&mut state, "$join_mallory", "@mallory:example.org");
+
+    assert_eq!(
+        user::get_sender_power_level("@alice:example.org", &state, StateResVersion::V2),
+        100,
+        "the v11 create sender is the creator"
+    );
+    assert_eq!(
+        user::get_sender_power_level("@mallory:example.org", &state, StateResVersion::V2),
+        0,
+        "content.creator gives no creator authority in v11"
+    );
+
+    let alice_topic = make_room_event(
+        "$alice_topic",
+        "m.room.topic",
+        Some(""),
+        "@alice:example.org",
+        json!({"topic": "allowed"}),
+    );
+    let mallory_topic = make_room_event(
+        "$mallory_topic",
+        "m.room.topic",
+        Some(""),
+        "@mallory:example.org",
+        json!({"topic": "denied"}),
+    );
+    assert!(
+        check_auth(&alice_topic, &state, StateResVersion::V2, None).is_ok(),
+        "the create sender has creator power before any power_levels event"
+    );
+    assert!(matches!(
+        check_auth(&mallory_topic, &state, StateResVersion::V2, None),
+        Err(AuthError::InsufficientPowerLevel {
+            required: 50,
+            actual: 0,
+            ..
+        })
+    ));
+
+    let redacted = create.redacted("11");
+    assert_eq!(
+        redacted.content, content,
+        "v11 preserves the entire create content, including a supplied creator field"
+    );
+}
+
+/// The creator may join an invite-only room straight after the create event.
+/// v10 reads the creator from `content.creator` and v11 from the sender, although
+/// both use state resolution v2.
+#[test]
+fn test_first_join_uses_the_creator_of_the_room_version() {
+    for (version, creator, other) in [
+        ("10", "@mallory:example.org", "@alice:example.org"),
+        ("11", "@alice:example.org", "@mallory:example.org"),
+    ] {
+        let create = make_room_create(
+            "$create",
+            "@alice:example.org",
+            json!({"room_version": version, "creator": "@mallory:example.org"}),
+        );
+        let mut state = RoomState::new();
+        insert_event(&mut state, M_ROOM_CREATE, "", create);
+
+        let first_join = |user: &str| {
+            let mut join = make_member("$join", user, user, "join");
+            join.prev_events = vec!["$create".into()];
+            check_auth(&join, &state, StateResVersion::V2, None)
+        };
+        assert!(
+            first_join(creator).is_ok(),
+            "v{version}: {creator} created it"
+        );
+        assert!(first_join(other).is_err(), "v{version}: {other} did not");
+    }
+}
+
+/// The rule that allows a first power levels event comes after the check of the
+/// sender's power, so a member who is not the creator cannot take over a room
+/// that has no power levels yet.
+#[test]
+fn test_only_the_creator_sends_the_first_power_levels() {
+    const ALICE: &str = "@alice:example.org";
+    const BOB: &str = "@bob:example.org";
+    for (version, resolver) in [
+        ("1", StateResVersion::V1),
+        ("10", StateResVersion::V2),
+        ("11", StateResVersion::V2),
+        ("12", StateResVersion::V2_1),
+    ] {
+        let content = json!({"room_version": version, "creator": ALICE});
+        let create = make_room_create("$create", ALICE, content);
+        let mut state = RoomState::new();
+        insert_event(&mut state, M_ROOM_CREATE, "", create);
+        for user in [ALICE, BOB] {
+            insert_event(
+                &mut state,
+                M_ROOM_MEMBER,
+                user,
+                make_member(user, user, user, "join"),
+            );
+        }
+
+        let first_levels = |sender: &str| {
+            let content = json!({"users": {"@bob:example.org": 100}});
+            let levels = make_event("$levels", M_ROOM_POWER_LEVELS, Some(""), sender, content);
+            check_auth(&with_room(levels), &state, resolver, None)
+        };
+        assert!(
+            first_levels(ALICE).is_ok(),
+            "v{version}: {:?}",
+            first_levels(ALICE)
+        );
+        assert!(
+            matches!(
+                first_levels(BOB),
+                Err(AuthError::InsufficientPowerLevel { .. })
+            ),
+            "v{version}"
+        );
+    }
+}
+
+/// Room v12 gives `additional_creators` creator authority too: an additional
+/// creator who has joined may send the first power levels event, while an
+/// ordinary joined member may not.
+#[test]
+fn test_additional_creator_sends_the_first_power_levels_in_v12() {
+    const ALICE: &str = "@alice:example.org";
+    const EXTRA: &str = "@extra:example.org";
+    const BOB: &str = "@bob:example.org";
+
+    let create = make_room_create(
+        "$create",
+        ALICE,
+        json!({
+            "room_version": "12",
+            "additional_creators": [EXTRA]
+        }),
+    );
+    let mut state = RoomState::new();
+    insert_event(&mut state, M_ROOM_CREATE, "", create);
+    for user in [ALICE, EXTRA, BOB] {
+        insert_event(
+            &mut state,
+            M_ROOM_MEMBER,
+            user,
+            make_member(user, user, user, "join"),
+        );
+    }
+
+    let first_levels = |sender: &str| {
+        let levels = make_event(
+            "$levels",
+            M_ROOM_POWER_LEVELS,
+            Some(""),
+            sender,
+            json!({"events_default": 1}),
+        );
+        check_auth(&with_room(levels), &state, StateResVersion::V2_1, None)
+    };
+    assert!(
+        first_levels(ALICE).is_ok(),
+        "the primary creator may send the first power levels"
+    );
+    assert!(
+        first_levels(EXTRA).is_ok(),
+        "an authorized, joined additional_creator may send the first power levels"
+    );
+    assert!(
+        matches!(
+            first_levels(BOB),
+            Err(AuthError::InsufficientPowerLevel { .. })
+        ),
+        "an ordinary joined member still may not send the first power levels"
+    );
+}
+
+/// Rule 10.4 (V12) identifies the primary creator by the create sender, not by
+/// the legacy `content.creator` field.
+#[test]
+fn test_pl_v12_rule_10_4_uses_create_sender() {
+    let state = utils_extra::parse_jsonl_state(
+        r#"
+{"event_id": "$create", "type": "m.room.create", "state_key": "", "sender": "@admin:example.com", "content": {"creator": "@mallory:example.com", "room_version": "12"}}
+{"event_id": "$join", "type": "m.room.member", "state_key": "@admin:example.com", "sender": "@admin:example.com", "content": {"membership": "join"}}
+"#,
+    );
+    let sender_in_users = utils::parse_jsonl_events(
+        r#"
+{"event_id": "$pl0", "type": "m.room.power_levels", "state_key": "", "sender": "@admin:example.com", "content": {"users": {"@admin:example.com": 100}}}
+"#,
+    );
+    assert!(matches!(
+        check_auth(
+            &sender_in_users[0],
+            &state,
+            StateResVersion::V2_1,
+            None
+        ),
+        Err(AuthError::InvalidSyntax(message))
+            if message.contains("users contains creator @admin:example.com")
+    ));
+
+    let legacy_field_in_users = utils::parse_jsonl_events(
+        r#"
+{"event_id": "$pl0", "type": "m.room.power_levels", "state_key": "", "sender": "@admin:example.com", "content": {"users": {"@mallory:example.com": 100}}}
+"#,
+    );
+    assert!(
+        check_auth(
+            &legacy_field_in_users[0],
+            &state,
+            StateResVersion::V2_1,
+            None
+        )
+        .is_ok(),
+        "the legacy content.creator is not the v12 primary creator"
     );
 }
 
@@ -4009,6 +4251,7 @@ fn test_rule_2_2_absent_from_state_not_required() {
         "@alice:example.com",
         "join",
     );
+    alice_join.prev_events = vec!["$c".into()];
     alice_join.auth_events = vec!["$c".into()];
 
     let res = check_auth_with_context(

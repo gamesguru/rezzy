@@ -9,7 +9,7 @@
 //! the outcome.
 
 use super::RangePrefilterReachability;
-use crate::basespec::rezzy_types::LeanEvent;
+use crate::basespec::rezzy_types::{DagNode, LeanEvent};
 use crate::HashMap;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
@@ -158,6 +158,48 @@ where
         .collect()
 }
 
+/// The conflicted subgraph's event IDs, read from the conflicted events' own
+/// auth history.
+///
+/// Every path between two conflicted events lies in that history, so the rest of
+/// `events` is never visited and no index is built. That matters to callers that
+/// resolve many merges over one room-wide map.
+pub(crate) fn conflicted_subgraph_ids<R, Id, C, S, K>(
+    events: &HashMap<Id, LeanEvent<Id, C, K>, S>,
+    conflicted_set: &[Id],
+) -> Vec<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: crate::basespec::rezzy_types::EventId,
+    S: core::hash::BuildHasher,
+{
+    // Walk back, remembering which events cite each one.
+    let mut cited_by: crate::FastMap<&Id, Vec<&Id>> = crate::FastMap::default();
+    let mut seen: crate::FastSet<&Id> = conflicted_set.iter().collect();
+    let mut todo: Vec<&Id> = seen.iter().copied().collect();
+    while let Some(id) = todo.pop() {
+        let Some(event) = events.get(id) else {
+            continue;
+        };
+        for auth_id in event.auth_chain_events_with_rules::<R>() {
+            cited_by.entry(auth_id).or_default().push(id);
+            if seen.insert(auth_id) {
+                todo.push(auth_id);
+            }
+        }
+    }
+
+    // Walk forward again from the conflicted events, along those edges only.
+    let mut between: crate::FastSet<&Id> = crate::FastSet::default();
+    todo.extend(conflicted_set);
+    while let Some(id) = todo.pop() {
+        if between.insert(id) {
+            todo.extend(cited_by.get(id).into_iter().flatten().copied());
+        }
+    }
+    between.into_iter().cloned().collect()
+}
+
 /// Ancestors (up the `auth_events` chain) of `conflicted_set`, with an optional
 /// depth bound, plus any referenced auth events absent from `events`.
 fn collect_backwards_reachable<Id, C, S, K>(
@@ -222,4 +264,54 @@ fn intersect_sets<Id: Ord + Clone>(a: &BTreeSet<Id>, b: &BTreeSet<Id>) -> Vec<Id
         .filter(|id| larger.contains(*id))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    /// The walk that reads only the conflicted events' history finds the same
+    /// events as the one that indexes the whole graph.
+    #[test]
+    fn walking_the_history_matches_the_whole_graph() {
+        let mut state = 1_u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33).checked_rem(bound).unwrap_or(0)
+        };
+        let mut between = 0_usize;
+        for _ in 0..300 {
+            let mut graph: HashMap<String, LeanEvent> = HashMap::new();
+            for n in 0..30_u64 {
+                let auth_events = (0..next(4))
+                    .filter(|_| n > 0)
+                    .map(|_| format!("${}", next(n)))
+                    .collect();
+                let event = LeanEvent {
+                    event_id: format!("${n}"),
+                    auth_events,
+                    ..Default::default()
+                };
+                graph.insert(event.event_id.clone(), event);
+            }
+            let conflicted: Vec<String> = (0..=next(4)).map(|_| format!("${}", next(30))).collect();
+
+            let mut walked = conflicted_subgraph_ids::<crate::basespec::rules::Stable, _, _, _, _>(
+                &graph,
+                &conflicted,
+            );
+            walked.sort();
+            let mut whole: Vec<String> = compute_v2_1_conflicted_subgraph(&graph, &conflicted)
+                .into_keys()
+                .collect();
+            whole.sort();
+            assert_eq!(walked, whole, "conflicted: {conflicted:?}");
+            between = between.max(walked.len().saturating_sub(conflicted.len()));
+        }
+        assert!(between > 0, "no graph had an event between conflicted ones");
+    }
 }

@@ -1744,9 +1744,28 @@ pub trait EventLike: DagNode {
         self.content().get_redact()
     }
 
-    /// Returns the `creator` field from `m.room.create` content.
+    /// Returns the raw `creator` field from `m.room.create` content.
+    ///
+    /// The field has no meaning from v11 on, although a supplied value survives
+    /// redaction there. To learn who created the room, use
+    /// [`room_creator`](Self::room_creator).
     fn get_creator(&self) -> Option<&str> {
         self.content().get_creator()
+    }
+
+    /// Returns the primary creator that this `m.room.create` event establishes
+    /// under `rules`, the rules of the room version it declares.
+    ///
+    /// Room versions 1-10 name the creator in `content.creator`, with the sender
+    /// as the fallback for an event that lacks it. From v11 the creator is the
+    /// sender, whatever the content says (MSC2175). v10 and v11 share a state
+    /// resolution version, so that version cannot decide this.
+    fn room_creator(&self, rules: &crate::basespec::room_versions::Rules) -> &str {
+        if rules.creator_in_content {
+            self.get_creator().unwrap_or_else(|| self.sender())
+        } else {
+            self.sender()
+        }
     }
 
     /// Returns the `room_version` field from `m.room.create` content.
@@ -3310,6 +3329,10 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
                 "m.room.create content.additional_creators must be an array of valid MXID strings",
             );
         }
+        // MSC2175 (v11): the field is neither required nor checked.
+        if spec.is_some_and(|spec| !spec.rules.creator_in_content) {
+            return Ok(());
+        }
         let Some(creator) = self.content.get_creator() else {
             return Err("m.room.create content must have a 'creator' property");
         };
@@ -3470,7 +3493,8 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         self.content.get_redact()
     }
 
-    /// Get the creator of the room.
+    /// Get the raw `creator` field, which has no meaning from room version 11.
+    /// For the room's creator, use [`EventLike::room_creator`].
     pub fn get_creator(&self) -> Option<&str>
     where
         C: EventContent,

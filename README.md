@@ -73,6 +73,19 @@ contract before resolving or persisting state.
 use rezzy::*; // resolve_iterative_sort, LeanEvent, SharedState, StateResVersion, ...
 ```
 
+## Output formats and authorization
+
+`resolve-state`, `default`, `summary`, `events` and `federation` present the
+resolved state. When the history reachable from the queried heads is complete,
+these formats also exclude events a server would refuse on receipt.
+
+`hamt`, `deltas`, `timeline` and `timeline-chronological` are raw-input views:
+they walk every loaded event in the input DAG instead of filtering through the
+complete-history authorization pass. An event that a server would refuse still
+appears in these formats unless the input itself marks it `rejected` (timeline
+honors that flag, and applies only authorized redactions). Use the resolved
+state formats when the question is what state the room authorizes.
+
 ## Documentation
 
 Design notes live in the `docs` submodule. A default clone leaves it empty; to

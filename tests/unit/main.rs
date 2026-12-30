@@ -57,6 +57,7 @@ mod test_v2_power_events;
 
 mod test_banned_user_redaction;
 mod test_checkpoint_compositionality;
+mod test_merge_differences;
 mod test_soft_fail_resurrection;
 mod test_state_reset_class1_witnesses;
 mod test_state_reset_class2b_witness;

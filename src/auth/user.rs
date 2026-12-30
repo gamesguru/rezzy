@@ -16,6 +16,7 @@ use crate::basespec::event_types::{
     DEFAULT_PL_USER, MAX_POWER_LEVEL_RUST, M_ROOM_CREATE, M_ROOM_POWER_LEVELS,
 };
 use crate::basespec::rezzy_types::{EventContent, EventLike, StateResVersion};
+use crate::basespec::room_versions::v1_default_rules;
 
 /// Get the effective power level of a user from the current room state.
 ///
@@ -65,11 +66,13 @@ pub fn get_sender_power_level<Id, C: EventContent, E: EventLike<Id = Id, Content
         }
     } else if let Some(create_event) = state.get_event(M_ROOM_CREATE, "") {
         // V1–V11 fallback: if no PL event exists, the room creator gets PL 100.
-        // V1–V10 define the creator via `content.creator`; V11 deprecated that
-        // field in favor of `sender`.  Falls back to `sender` if absent.
         // V12+ creators get `i64::MAX` via the path above and never reach here.
-        let creator = create_event.get_creator().unwrap_or(create_event.sender());
-        if creator == sender {
+        let rules = create_event
+            .content()
+            .get_room_version()
+            .and_then(|id| state.room_version_spec(id))
+            .map_or_else(v1_default_rules, |spec| &spec.rules);
+        if create_event.room_creator(rules) == sender {
             return 100;
         }
     }

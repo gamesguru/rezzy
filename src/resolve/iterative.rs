@@ -198,59 +198,6 @@ pub fn expand_v2_power_events_auth_chains<
     }
 }
 
-/// MSC4297 (v2.1+): Routes administrative ancestral power events from `auth_context` into `power_events`.
-pub(crate) fn route_msc4297_ancestral_power_events<
-    Id: EventId,
-    C: EventContent + Clone,
-    S1: BuildHasher,
-    S2: BuildHasher,
-    K: Clone,
->(
-    power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S1>,
-    auth_context: &HashMap<Id, LeanEvent<Id, C, K>, S2>,
-    original_conflicted_keys: &alloc::collections::BTreeSet<Id>,
-    version: StateResVersion,
-) {
-    if version.is_v2_1_family() {
-        let mut conflicted_power_ancestry = alloc::collections::BTreeSet::new();
-        let mut queue = alloc::collections::VecDeque::new();
-        for ev in power_events.values() {
-            for aid in &ev.auth_events {
-                queue.push_back(aid.clone());
-            }
-        }
-        while let Some(aid) = queue.pop_front() {
-            if conflicted_power_ancestry.insert(aid.clone()) {
-                if let Some(aev) = auth_context.get(&aid) {
-                    for parent_id in &aev.auth_events {
-                        queue.push_back(parent_id.clone());
-                    }
-                }
-            }
-        }
-
-        for id in &conflicted_power_ancestry {
-            if original_conflicted_keys.contains(id) {
-                continue;
-            }
-            if let Some(ev) = auth_context.get(id) {
-                // NOTE: V2.1.1+ strictly isolates the supplemental merge to PLs and creates.
-                // V2.1 (MSC4297) supplemented `m.room.join_rules`, which inadvertently caused the
-                // Invite Lock bug (evaluating historical joins against newer invite-only rules).
-                let is_join_rules_allowed =
-                    ev.event_type == "m.room.join_rules" && version == StateResVersion::V2_1;
-
-                if ev.event_type == "m.room.power_levels"
-                    || ev.event_type == "m.room.create"
-                    || is_join_rules_allowed
-                {
-                    power_events.insert(id.clone(), ev.clone());
-                }
-            }
-        }
-    }
-}
-
 /// Runs the sequential power phase iterative auth checks to establish the authoritative administrative framework.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K, R: Rules>(
@@ -280,8 +227,8 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K, R: Rul
             .sort_with_rules::<R>();
     for id in &sorted_power_ids {
         // Every power event is drawn from the conflicted set or the auth
-        // context (route_power_events + expand_v2 + route_msc4297), so a sorted
-        // id is normally resolvable here. Malformed input could still produce
+        // context (route_power_events + expand_v2), so a sorted id is normally
+        // resolvable here. Malformed input could still produce
         // a sorted id that isn't backed by either map; skip it rather than
         // panic (same graceful-skip pattern used for missing state_key below).
         let Some(event) = conflicted_events.get(id).or_else(|| auth_context.get(id)) else {
@@ -388,33 +335,6 @@ where
     }
 }
 
-/// Merges unconflicted power events into `resolved` for V2.1+.
-pub(crate) fn merge_unconflicted_power_events<Id, K>(
-    version: StateResVersion,
-    unconflicted_state: &SharedState<Id, K>,
-    resolved: &mut SharedState<Id, K>,
-    empty_key: &K,
-) where
-    Id: Clone,
-    K: Ord + Clone,
-{
-    use crate::basespec::event_types::{M_ROOM_CREATE, M_ROOM_JOIN_RULES, M_ROOM_POWER_LEVELS};
-
-    // Under V2.1+, progressive state resolution starts empty, meaning unconflicted power
-    // events are missing from `resolved`. We must merge unconflicted power events (like power levels)
-    // into `resolved` before building the mainline, so they are visible to `build_mainline` and sorting.
-    if version.is_v2_1_plus() {
-        for event_type in [M_ROOM_POWER_LEVELS, M_ROOM_JOIN_RULES, M_ROOM_CREATE] {
-            let key = (EventType::from(event_type), empty_key.clone());
-            if let Some(v) = unconflicted_state.get(&key) {
-                if !resolved.contains_key(&key) {
-                    resolved.insert(key, v.clone());
-                }
-            }
-        }
-    }
-}
-
 /// Executes the first half of the Matrix State Resolution algorithm (the power phase).
 ///
 /// This involves setting up the sorting context, dividing events into power and non-power events,
@@ -425,7 +345,6 @@ pub(crate) fn execute_power_phase<'a, Id, C, S1, S2, K>(
     unconflicted_state: &SharedState<Id, K>,
     conflicted_events: &'a HashMap<Id, LeanEvent<Id, C, K>, S1>,
     auth_context: &'a HashMap<Id, LeanEvent<Id, C, K>, S2>,
-    original_conflicted_keys: &alloc::collections::BTreeSet<Id>,
     version: StateResVersion,
     empty_key: &K,
 ) -> (
@@ -463,13 +382,6 @@ where
             conflicted_events,
         );
     }
-
-    route_msc4297_ancestral_power_events(
-        &mut power_events,
-        auth_context,
-        original_conflicted_keys,
-        version,
-    );
 
     let create_key = (
         EventType::from(crate::basespec::event_types::M_ROOM_CREATE),
@@ -1014,8 +926,6 @@ where
         empty_key,
     } = inputs;
     assert_admitted::<R>(version);
-    let original_conflicted_keys =
-        prepare_conflicted_and_keys(conflicted_events, auth_context, version);
 
     // MSC4297 (v2.1+): The algorithm starts from an empty set of state.
     let mut resolved = get_initial_resolved_state(unconflicted_state, version);
@@ -1024,7 +934,6 @@ where
         unconflicted_state,
         conflicted_events,
         auth_context,
-        &original_conflicted_keys,
         version,
         empty_key,
     );
@@ -1051,8 +960,6 @@ where
     );
 
     let sort_set = &conflicted_events;
-
-    merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
     // Step 3: Build the power-level mainline for mainline sort
     let mainline = build_mainline_with_cache_with_rules::<R, Id, C, LeanEvent<Id, C, K>, K>(
@@ -1474,7 +1381,6 @@ where
         unconflicted_state,
         conflicted_events,
         auth_context,
-        &original_conflicted_keys,
         version,
         empty_key,
     );
@@ -1539,8 +1445,6 @@ where
     }
 
     // --- Non-power phase (with delta tracking) ---
-
-    merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
     let mainline =
         build_mainline_with_rules::<R, _, _, _, _>(&resolved, &sort_context, empty_key, version);
@@ -1933,42 +1837,6 @@ mod tests {
             power_events.contains_key("$member"),
             "the fallback must clone the event from sort_set when absent from non_power_events"
         );
-    }
-
-    #[test]
-    fn route_msc4297_skips_ancestry_ids_absent_from_auth_context() {
-        // A power event whose auth chain cites `$missing`, which is absent from
-        // `auth_context`: the ancestry walk reaches it and `auth_context.get`
-        // returns `None`, so nothing is added to `power_events`.
-        let mut power_events: HashMap<String, LeanEvent> = HashMap::new();
-        power_events.insert(
-            "$pl".to_string(),
-            LeanEvent {
-                event_id: "$pl".into(),
-                event_type: "m.room.power_levels".into(),
-                state_key: Some(String::new()),
-                sender: "@a:example.com".into(),
-                content: crate::json!({ "users": { "@a:example.com": 100 } }),
-                auth_events: alloc::vec!["$missing".to_string()],
-                ..Default::default()
-            },
-        );
-        let auth_context: HashMap<String, LeanEvent> = HashMap::new();
-        let original_conflicted_keys = alloc::collections::BTreeSet::new();
-
-        route_msc4297_ancestral_power_events(
-            &mut power_events,
-            &auth_context,
-            &original_conflicted_keys,
-            StateResVersion::V2_1,
-        );
-
-        assert_eq!(
-            power_events.len(),
-            1,
-            "an ancestry id absent from auth_context must add nothing"
-        );
-        assert!(power_events.contains_key("$pl"));
     }
 
     /// Synapse `test_state_reset_replay_conflicted_subgraph` (MSC4297 / V2.1):

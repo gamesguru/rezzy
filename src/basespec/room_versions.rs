@@ -137,6 +137,11 @@ pub struct Rules {
     pub redaction: RedactionProfile,
     /// Reject a PDU with no top-level `room_id` (v1-v11; v12 derives it from the create event).
     pub create_room_id_required: bool,
+    /// `m.room.create` must have `content.creator`, which names the room creator
+    /// (v1-v10). From v11 the field means nothing and the sender is the creator
+    /// (MSC2175). Read the creator through
+    /// [`EventLike::room_creator`](crate::basespec::rezzy_types::EventLike::room_creator).
+    pub creator_in_content: bool,
     /// Create-event rules introduced by v12 (inherited by rows built from `rules_v12()`).
     pub create_rules_v12: bool,
     /// v12+ forbids citing `m.room.create` in `auth_events`.
@@ -209,6 +214,7 @@ const NO_V12: Rules = Rules {
     strict_canonical_numbers: false,
     redaction: RedactionProfile::V1,
     create_room_id_required: true,
+    creator_in_content: true,
     create_rules_v12: false,
     create_citation_forbidden: false,
     creator_infinite_power: false,
@@ -258,6 +264,7 @@ const RULES_V10: Rules = Rules {
 
 const RULES_V11: Rules = Rules {
     redaction: RedactionProfile::V11,
+    creator_in_content: false,
     ..RULES_V10
 };
 
@@ -443,6 +450,7 @@ mod tests {
             redaction: RedactionProfile,
             ref_hash: bool,
             create_room_id_required: bool,
+            creator_in_content: bool,
             v12: bool,
             principal: bool,
             overlays: Overlays,
@@ -457,6 +465,7 @@ mod tests {
                 redaction: RedactionProfile::V1,
                 ref_hash: false,
                 create_room_id_required: true,
+                creator_in_content: true,
                 v12: false,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -469,6 +478,7 @@ mod tests {
                 redaction: RedactionProfile::V9,
                 ref_hash: true,
                 create_room_id_required: true,
+                creator_in_content: true,
                 v12: false,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -481,6 +491,7 @@ mod tests {
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
                 create_room_id_required: true,
+                creator_in_content: false,
                 v12: false,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -493,6 +504,7 @@ mod tests {
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
                 create_room_id_required: false,
+                creator_in_content: false,
                 v12: true,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -517,6 +529,11 @@ mod tests {
             );
             assert_eq!(
                 spec.rules.create_room_id_required, row.create_room_id_required,
+                "{}",
+                row.id
+            );
+            assert_eq!(
+                spec.rules.creator_in_content, row.creator_in_content,
                 "{}",
                 row.id
             );

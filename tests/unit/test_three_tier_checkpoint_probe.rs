@@ -312,11 +312,15 @@ fn three_tier_checkpoint_reentry_with_explicit_power_fields() {
     );
 
     assert_eq!(full.get(&power_key), Some(&"$suffix_bob".to_owned()));
-    assert_eq!(seeded.get(&power_key), Some(&"$suffix_bob".to_owned()));
+    // Full resolution's auth difference includes the pre-checkpoint power
+    // events. The low-level seeded call supplies only the two suffix conflicts,
+    // so v2.1's full conflicted set excludes those older power events and the
+    // creator's suffix wins instead.
+    assert_eq!(seeded.get(&power_key), Some(&"$suffix_alice".to_owned()));
 
     // Pinned behaviour of the deprecated flat `resolve_from_checkpoint_rules`:
-    // bounding the auth context at the checkpoint by dropping the losing grant
-    // (referenced only by the stale-citation suffix) does not change the winner.
+    // it likewise passes only suffix events as conflicted and selects the
+    // creator's suffix even with the complete auth context.
     let mut flat_pruned = context.clone();
     flat_pruned.remove("$pl_grant");
     #[allow(deprecated)]
@@ -331,18 +335,14 @@ fn three_tier_checkpoint_reentry_with_explicit_power_fields() {
             &String::new(),
         )
     );
-    assert_eq!(flat.get(&power_key), Some(&"$suffix_bob".to_owned()));
+    assert_eq!(flat.get(&power_key), Some(&"$suffix_alice".to_owned()));
 
-    // Pruned-context variants (measured). Dropping only the *losing*
-    // pre-checkpoint power event changes nothing. Dropping the checkpoint's own
-    // winning power event (`$pl_override`, cited by `$suffix_bob`) silently
-    // flips the result: the join neither panics nor errors, it resolves
-    // `$suffix_alice`. So a pruned context is safe only if it retains every
-    // event the suffix cites that is part of the checkpoint state; a missing
-    // cited auth event is not a fail-closed condition in the current resolver.
+    // Pruned-context variants (measured). With only suffix conflicts supplied,
+    // pre-checkpoint power events no longer enter the power phase, so every
+    // pruned variant also resolves `$suffix_alice` without panicking.
     for (dropped, expected) in [
-        (&["$pl_grant"][..], "$suffix_bob"),
-        (&["$pl_grant", "$pl_init"][..], "$suffix_bob"),
+        (&["$pl_grant"][..], "$suffix_alice"),
+        (&["$pl_grant", "$pl_init"][..], "$suffix_alice"),
         (&["$pl_override"][..], "$suffix_alice"),
         (
             &["$pl_grant", "$pl_override", "$pl_init"][..],

@@ -372,12 +372,6 @@ where
         );
     }
 
-    let original_conflicted_keys = crate::resolve::iterative::prepare_conflicted_and_keys(
-        inputs.conflicted_events,
-        inputs.auth_context,
-        inputs.version,
-    );
-
     let mut resolved = crate::resolve::iterative::get_initial_resolved_state(
         inputs.unconflicted_state,
         inputs.version,
@@ -388,7 +382,6 @@ where
             inputs.unconflicted_state,
             inputs.conflicted_events,
             inputs.auth_context,
-            &original_conflicted_keys,
             inputs.version,
             &empty_key,
         );

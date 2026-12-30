@@ -46,12 +46,17 @@ fn member(id: &str, user: &str, sender: &str, membership: &str) -> LeanEvent {
 }
 
 fn power_levels(id: &str, users: &rezzy::JsonValue) -> LeanEvent {
+    let mut users = users.clone();
+    // v12 forbids listing the create sender (the primary creator) in `users`.
+    if let Some(object) = users.as_object_mut() {
+        object.remove(ALICE);
+    }
     make_event(
         id,
         "m.room.power_levels",
         Some(""),
         ALICE,
-        json!({"users": users.clone(), "ban": 50, "kick": 50}),
+        json!({"users": users, "ban": 50, "kick": 50}),
     )
 }
 

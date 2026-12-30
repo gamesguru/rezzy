@@ -1139,25 +1139,23 @@ pub fn check_auth_with_context_and_overlays_with_rules<
 
     // Rule 4: Check power level requirements
     // Skip for m.room.member (handled separately in check_membership_rules).
-    // Also skip for m.room.power_levels when no PL event exists in state:
-    // the spec's Rule 10.2 says "If there is no previous m.room.power_levels
-    // event in the room, allow", which takes precedence over Rule 8's generic
-    // PL check. Without this, the bootstrap PL event can never pass auth.
+    // The first m.room.power_levels event is not exempt: the rule that allows it
+    // when there is no previous one comes after this check. Without power levels
+    // the creator has power 100 and everybody else 0, so only the creator passes.
     if event_type != M_ROOM_MEMBER {
-        let no_pl_event = state.get_event(M_ROOM_POWER_LEVELS, "").is_none();
-        let is_first_pl = no_pl_event && event_type == M_ROOM_POWER_LEVELS;
+        if event_type == M_ROOM_POWER_LEVELS && state.get_event(M_ROOM_POWER_LEVELS, "").is_none() {
+            // Report a missing create event as such, not as missing power.
+            declared_rules_require_create(state)?;
+        }
+        let sender_pl = user::get_sender_power_level(event.sender(), state, version);
+        let required_pl = get_required_power_level(event_type, event.state_key(), state);
 
-        if !is_first_pl {
-            let sender_pl = user::get_sender_power_level(event.sender(), state, version);
-            let required_pl = get_required_power_level(event_type, event.state_key(), state);
-
-            if sender_pl < required_pl {
-                return Err(AuthError::InsufficientPowerLevel {
-                    required: required_pl,
-                    actual: sender_pl,
-                    event_type: event_type.into(),
-                });
-            }
+        if sender_pl < required_pl {
+            return Err(AuthError::InsufficientPowerLevel {
+                required: required_pl,
+                actual: sender_pl,
+                event_type: event_type.into(),
+            });
         }
     }
 
@@ -1204,12 +1202,11 @@ pub fn check_auth_with_context_and_overlays_with_rules<
         if is_v12_plus {
             if let Some(create_event) = state.get_event(M_ROOM_CREATE, "") {
                 let create_content = create_event.content();
-                if let Some(creator) = create_content.get_creator() {
-                    if new_content.has_user_in_users(creator) {
-                        return Err(AuthError::InvalidSyntax(alloc::format!(
-                            "m.room.power_levels users contains creator {creator}"
-                        )));
-                    }
+                let creator = create_event.room_creator(rules);
+                if new_content.has_user_in_users(creator) {
+                    return Err(AuthError::InvalidSyntax(alloc::format!(
+                        "m.room.power_levels users contains creator {creator}"
+                    )));
                 }
                 // Check additional_creators — use key-only iteration so non-integer
                 // valued entries are still caught.
@@ -2189,12 +2186,13 @@ fn check_join_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content 
     let supports_restricted = rules.restricted_join;
     let supports_knock_restricted = rules.knock_restricted;
 
-    let is_creator = state
-        .get_event(M_ROOM_CREATE, "")
-        .is_some_and(|ev| ev.sender() == event.sender());
+    let is_creator = state.get_event(M_ROOM_CREATE, "").is_some_and(|ev| {
+        ev.room_creator(rules) == event.sender()
+            && matches!(event.prev_events(), [only] if only == ev.event_id())
+    });
 
     if is_creator {
-        // Room creator can always join
+        // Only the creator's join whose sole predecessor is the create event
     } else if join_rule == RULE_INVITE || join_rule == RULE_KNOCK {
         if current_membership == MEM_INVITE || current_membership == MEM_JOIN {
             // Allowed

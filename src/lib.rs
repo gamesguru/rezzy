@@ -114,6 +114,14 @@ pub use state::*;
 /// This is a library-level input so downstream callers can choose between
 /// timeline-oriented output and the raw resolved-state view without depending
 /// on the CLI binary.
+///
+/// `ResolveState`, `Default`, `Summary`, `Events` and `Federation` present the
+/// resolved state. The CLI additionally filters events that a server would
+/// refuse when the history is complete. `Hamt`, `Deltas`, `Timeline` and
+/// `TimelineChronological` are raw-input views: the CLI walks every loaded
+/// event in the input DAG (honoring only an input event's own `rejected` /
+/// `soft_fail` flags where applicable) and does not treat refused events as
+/// absent from the state or timeline.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum OutputFormat {
     #[default]
