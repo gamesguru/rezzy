@@ -114,10 +114,10 @@ func exchange(t *testing.T, localIDs, remoteIDs []string) (diff *BucketDiffResul
 	}
 
 	var requests []BucketRequest
-       raw, err := json.Marshal(action["requests"])
-       if err != nil {
-               t.Fatal(err)
-       }
+	raw, err := json.Marshal(action["requests"])
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := json.Unmarshal(raw, &requests); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,44 @@
+{
+  "format": "msc4511-c-cross-proofs-v1",
+  "go_single_inclusion": {
+    "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "kind": "inclusion",
+    "proof_hex": "0001b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000504000104000302f9ad294f5fb5d31dc71242c45856609653ff2fcdf12da196baa7cd1eef59a6b7000000000000000101b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20000000000000003023c0a3ccdd0e34f9c0ce9d4284ef6787b820035aec4071242444d5863179046060000000000000001"
+  },
+  "go_single_non_inclusion": {
+    "key_hex": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+    "kind": "non_inclusion",
+    "proof_hex": "0001d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d401000000030400010285edf2a463c671e4d96fba4070be1347c00658149ff65d0f4ece23676afb7424000000000000000201c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c30000000000000004"
+  },
+  "rust_multiproof": {
+    "proof_hex": "0002b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4010000000504000104000302f9ad294f5fb5d31dc71242c45856609653ff2fcdf12da196baa7cd1eef59a6b7000000000000000101b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000000000301c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c30000000000000004",
+    "queries": [
+      {
+        "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "kind": "inclusion"
+      },
+      {
+        "key_hex": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+        "kind": "non_inclusion"
+      }
+    ]
+  },
+  "set": {
+    "count": 3,
+    "keys": [
+      {
+        "depth": 2,
+        "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      },
+      {
+        "depth": 3,
+        "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      },
+      {
+        "depth": 4,
+        "key_hex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+      }
+    ],
+    "root_hex": "4db683e6b1933dc2e39f771ed5643808358b44596c6db001e177332caabd5549"
+  }
+}

@@ -5,6 +5,7 @@ use core::fmt;
 
 use crate::json::Value;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 
 #[cfg(test)]
 #[path = "../../../support/merkle_keys.rs"]
@@ -83,6 +84,8 @@ pub enum MerkleError {
     NoLeaves,
     IntegerRange,
     UnsupportedNumber,
+    InvalidCreateId,
+    InvalidCausalSet,
 }
 
 impl fmt::Display for MerkleError {
@@ -95,6 +98,8 @@ impl fmt::Display for MerkleError {
             Self::NoLeaves => f.write_str("merkle: no leaves"),
             Self::IntegerRange => f.write_str("canonical json integer out of range"),
             Self::UnsupportedNumber => f.write_str("unsupported canonical json number"),
+            Self::InvalidCreateId => f.write_str("merkle: invalid create event or room ID"),
+            Self::InvalidCausalSet => f.write_str("merkle: invalid causal_set encoding"),
         }
     }
 }
@@ -141,6 +146,61 @@ pub struct CausalSetCommitment {
     pub root: Hash,
     /// Number of keys committed at `root`.
     pub count: u64,
+}
+
+/// Computes the canonical `causal` event-root child commitment from a decoded
+/// causal set root and count.
+#[must_use]
+pub fn causal_hash(commitment: CausalSetCommitment) -> Hash {
+    let count = commitment.count.to_be_bytes();
+    hash_parts(&[CAUSAL_DST, &commitment.root, &count])
+}
+
+/// Parses a `causal_set` JSON object strictly. It must contain exactly `root`
+/// and `count`; `root` is canonical unpadded base64url of 32 bytes and `count`
+/// is a canonical decimal string in u64 range.
+///
+/// # Errors
+///
+/// Returns [`MerkleError::InvalidCausalSet`] for any malformed encoding.
+pub fn parse_causal_set_commitment(value: &Value) -> Result<CausalSetCommitment, MerkleError> {
+    let Value::Object(object) = value else {
+        return Err(MerkleError::InvalidCausalSet);
+    };
+    if object.len() != 2 {
+        return Err(MerkleError::InvalidCausalSet);
+    }
+    let Some(Value::String(root_text)) = object.get("root") else {
+        return Err(MerkleError::InvalidCausalSet);
+    };
+    let Some(Value::String(count_text)) = object.get("count") else {
+        return Err(MerkleError::InvalidCausalSet);
+    };
+    if root_text.len() != 43 {
+        return Err(MerkleError::InvalidCausalSet);
+    }
+    let mut root = [0_u8; HASH_SIZE];
+    let decoded = URL_SAFE_NO_PAD
+        .decode_slice(root_text.as_bytes(), &mut root)
+        .map_err(|_| MerkleError::InvalidCausalSet)?;
+    if decoded != HASH_SIZE {
+        return Err(MerkleError::InvalidCausalSet);
+    }
+    if crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &root) != root_text.as_str() {
+        return Err(MerkleError::InvalidCausalSet);
+    }
+    let count_bytes = count_text.as_bytes();
+    if count_bytes.is_empty()
+        || count_bytes.len() > 20
+        || (count_bytes.len() > 1 && count_bytes[0] == b'0')
+        || !count_bytes.iter().all(u8::is_ascii_digit)
+    {
+        return Err(MerkleError::InvalidCausalSet);
+    }
+    let count = count_text
+        .parse::<u64>()
+        .map_err(|_| MerkleError::InvalidCausalSet)?;
+    Ok(CausalSetCommitment { root, count })
 }
 
 /// Typed wrapper for the `prev_events` component hash in [`event_root`].
@@ -200,6 +260,30 @@ pub struct StructuralBundle {
     pub body_root: Hash,
     /// Present only for the empty-parent base case.
     pub create_header_proof: Option<CreateHeaderProof>,
+}
+
+/// Canonical MSC4511C create-event header proof: proves `room_id` is null,
+/// `type` is `m.room.create`, and `state_key` is empty through one header root.
+#[derive(Debug, Clone)]
+pub struct CreateHeaderProofV1 {
+    pub room_id: Vec<ProofStep>,
+    pub event_type: Vec<ProofStep>,
+    pub state_key: Vec<ProofStep>,
+    pub auth_events_hash: Hash,
+    pub event_header_root: Hash,
+    pub content_hash: Hash,
+    pub other_signed_fields_hash: Hash,
+}
+
+/// Compact event material for checking the canonical MSC4511C structural
+/// commitment. The base room version commits no State-DAG fields.
+#[derive(Clone)]
+pub struct StructuralBundleV1 {
+    pub depth: u64,
+    pub prev_events: Vec<Hash>,
+    pub causal_set: CausalSetCommitment,
+    pub body_root: Hash,
+    pub create_header_proof: Option<CreateHeaderProofV1>,
 }
 
 struct Leaf {
@@ -432,6 +516,76 @@ pub fn event_root_from_body_root(parts: &EventRootFromBodyParts) -> Hash {
     hash_parts(&[ROOT_DST, &struct_root, &parts.body_root])
 }
 
+/// Inputs to [`event_root_v1`], the canonical MSC4511C event root for the base
+/// room version (which does not adopt State DAGs).
+pub struct EventRootV1Parts {
+    pub depth: u64,
+    pub prev_events_hash: PrevEventsHash,
+    pub auth_events_hash: AuthEventsHash,
+    pub causal_set: CausalSetCommitment,
+    pub event_header_root: EventHeaderRoot,
+    pub content_hash: ContentHash,
+    pub other_signed_fields_hash: OtherSignedFieldsHash,
+}
+
+/// Inputs to [`event_root_from_body_root_v1`].
+pub struct EventRootV1FromBodyParts {
+    pub depth: u64,
+    pub prev_events_hash: PrevEventsHash,
+    pub causal_set: CausalSetCommitment,
+    pub body_root: Hash,
+}
+
+/// Computes the canonical MSC4511C event root. Unlike the legacy
+/// [`event_root`], its `struct_root` has only `prev_dag` and `causal` children;
+/// there is no State-DAG child in this room version.
+#[must_use]
+pub fn event_root_v1(parts: &EventRootV1Parts) -> Hash {
+    event_root_from_body_root_v1(&EventRootV1FromBodyParts {
+        depth: parts.depth,
+        prev_events_hash: parts.prev_events_hash,
+        causal_set: parts.causal_set,
+        body_root: body_root(
+            parts.auth_events_hash.0,
+            parts.event_header_root.0,
+            parts.content_hash.0,
+            parts.other_signed_fields_hash.0,
+        ),
+    })
+}
+
+/// The canonical MSC4511C structural subtree. An Appendix B proof sends one of
+/// these hashes for each part of the subtree that it does not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructHashesV1 {
+    pub prev_dag: Hash,
+    pub causal: Hash,
+    pub struct_root: Hash,
+}
+
+/// Computes the canonical MSC4511C structural subtree.
+#[must_use]
+pub fn struct_hashes_v1(
+    depth: u64,
+    prev_events_hash: PrevEventsHash,
+    causal_set: CausalSetCommitment,
+) -> StructHashesV1 {
+    let prev_dag = hash_parts(&[PREV_DAG_DST, &depth.to_be_bytes(), &prev_events_hash.0]);
+    let causal = causal_hash(causal_set);
+    StructHashesV1 {
+        prev_dag,
+        causal,
+        struct_root: hash_parts(&[STRUCT_DST, &prev_dag, &causal]),
+    }
+}
+
+/// Combines the canonical MSC4511C structural subtree with an opaque body root.
+#[must_use]
+pub fn event_root_from_body_root_v1(parts: &EventRootV1FromBodyParts) -> Hash {
+    let structure = struct_hashes_v1(parts.depth, parts.prev_events_hash, parts.causal_set);
+    hash_parts(&[ROOT_DST, &structure.struct_root, &parts.body_root])
+}
+
 /// Computes the body subtree from its four committed components.
 #[must_use]
 pub fn body_root(
@@ -456,6 +610,65 @@ pub fn event_id(event_root: Hash) -> String {
         "${}",
         crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &event_root)
     )
+}
+
+/// Derives an `m.room.create` event's room ID from its event root.
+#[must_use]
+pub fn create_room_id_from_event_root(event_root: Hash) -> String {
+    format!(
+        "!{}",
+        crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &event_root)
+    )
+}
+
+/// Recovers the event root implied by a create event's room ID, rejecting
+/// malformed or non-canonical base64url.
+///
+/// # Errors
+///
+/// Returns [`MerkleError::InvalidCreateId`] when `room_id` is not `!` followed
+/// by canonical unpadded base64url of exactly 32 bytes.
+pub fn event_root_from_create_room_id(room_id: &str) -> Result<Hash, MerkleError> {
+    let Some(encoded) = room_id.strip_prefix('!') else {
+        return Err(MerkleError::InvalidCreateId);
+    };
+    if encoded.len() != 43 {
+        return Err(MerkleError::InvalidCreateId);
+    }
+    let mut root = [0_u8; HASH_SIZE];
+    let decoded = URL_SAFE_NO_PAD
+        .decode_slice(encoded.as_bytes(), &mut root)
+        .map_err(|_| MerkleError::InvalidCreateId)?;
+    if decoded != HASH_SIZE || create_room_id_from_event_root(root) != room_id {
+        return Err(MerkleError::InvalidCreateId);
+    }
+    Ok(root)
+}
+
+/// Derives the create event ID implied by a room ID.
+///
+/// # Errors
+///
+/// Returns [`MerkleError::InvalidCreateId`] if `room_id` is not a canonical
+/// create room ID.
+pub fn create_event_id_from_room_id(room_id: &str) -> Result<String, MerkleError> {
+    event_root_from_create_room_id(room_id)?;
+    Ok(format!("${}", &room_id[1..]))
+}
+
+/// Validates a create event ID and derives its room ID.
+///
+/// # Errors
+///
+/// Returns [`MerkleError::InvalidCreateId`] if `event_id` is not `$` followed
+/// by canonical unpadded base64url of exactly 32 bytes.
+pub fn room_id_from_create_event_id(event_id: &str) -> Result<String, MerkleError> {
+    let Some(encoded) = event_id.strip_prefix('$') else {
+        return Err(MerkleError::InvalidCreateId);
+    };
+    let room_id = format!("!{encoded}");
+    event_root_from_create_room_id(&room_id)?;
+    Ok(room_id)
 }
 
 /// Hashes an event-ID array while accepting its members as raw 32-byte event
@@ -622,6 +835,76 @@ pub fn verify_structural_bundle(
         body_root: bundle.body_root,
     });
     Ok(root == expected_event_root)
+}
+
+/// Verifies a canonical MSC4511C structural bundle against its expected event
+/// root. There is no State-DAG flag: this base layout commits only `depth`,
+/// `prev_events`, and `causal_set`, and a create base must prove `room_id` is
+/// null as well as `type` and empty `state_key`.
+///
+/// # Errors
+///
+/// Returns [`MerkleError`] if a predecessor list cannot be encoded as Matrix
+/// Canonical JSON. A structurally invalid bundle or mismatching root returns
+/// `Ok(false)`.
+pub fn verify_structural_bundle_v1(
+    bundle: &StructuralBundleV1,
+    expected_event_root: Hash,
+) -> Result<bool, MerkleError> {
+    if bundle.depth == 0 || bundle.depth > crate::basespec::event_types::MAX_SAFE_JSON_INTEGER {
+        return Ok(false);
+    }
+    let is_create = bundle.prev_events.is_empty();
+    if is_create {
+        let Some(proof) = &bundle.create_header_proof else {
+            return Ok(false);
+        };
+        if bundle.depth != 1
+            || bundle.causal_set.root != causal::EMPTY_HASH
+            || bundle.causal_set.count != 0
+            // Seven-leaf fixed header tree: room_id is leaf 2, state_key is
+            // leaf 5, and type is leaf 6.
+            || !path_sides_are(&proof.room_id, &[Side::Right, Side::Left, Side::Right])
+            || !path_sides_are(&proof.state_key, &[Side::Left, Side::Right, Side::Left])
+            || !path_sides_are(&proof.event_type, &[Side::Left, Side::Left])
+            || !verify_create_header_proof_v1(proof)?
+        {
+            return Ok(false);
+        }
+        if body_root(
+            proof.auth_events_hash,
+            proof.event_header_root,
+            proof.content_hash,
+            proof.other_signed_fields_hash,
+        ) != bundle.body_root
+        {
+            return Ok(false);
+        }
+    } else if bundle.create_header_proof.is_some() || bundle.depth < 2 {
+        return Ok(false);
+    }
+    if bundle.depth.saturating_sub(1) > bundle.causal_set.count {
+        return Ok(false);
+    }
+    let prev_events_hash = event_id_list_hash("prev_events", &bundle.prev_events)?;
+    let root = event_root_from_body_root_v1(&EventRootV1FromBodyParts {
+        depth: bundle.depth,
+        prev_events_hash: PrevEventsHash(prev_events_hash),
+        causal_set: bundle.causal_set,
+        body_root: bundle.body_root,
+    });
+    Ok(root == expected_event_root)
+}
+
+fn verify_create_header_proof_v1(proof: &CreateHeaderProofV1) -> Result<bool, MerkleError> {
+    let room_id_leaf = component_hash("room_id", &Value::Null)?;
+    let type_leaf = component_hash("type", &Value::from("m.room.create"))?;
+    let state_key_leaf = component_hash("state_key", &Value::from(""))?;
+    Ok(
+        verify_leaf_path(room_id_leaf, &proof.room_id, proof.event_header_root)
+            && verify_leaf_path(type_leaf, &proof.event_type, proof.event_header_root)
+            && verify_leaf_path(state_key_leaf, &proof.state_key, proof.event_header_root),
+    )
 }
 
 fn path_sides_are(path: &[ProofStep], sides: &[Side]) -> bool {
@@ -875,6 +1158,39 @@ pub mod causal {
 
     type NodePtr = Arc<Node>;
 
+    /// Whether a causal set uses legacy unannotated leaves or the canonical
+    /// MSC4511C depth-annotated leaf hash.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum CausalFormat {
+        #[default]
+        Legacy,
+        V1,
+    }
+
+    /// Why a canonical v1 causal set cannot be built.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CausalSetError {
+        /// A leaf depth is outside `1..=2^53-1`.
+        InvalidDepth,
+        /// One event ID was given two different depths. An event whose
+        /// `causal_set` would need both is invalid.
+        ConflictingDepth,
+    }
+
+    impl fmt::Display for CausalSetError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::InvalidDepth => "causal leaf depth is outside 1..=2^53-1",
+                Self::ConflictingDepth => "conflicting depths for one causal_set key",
+            })
+        }
+    }
+
+    impl core::error::Error for CausalSetError {}
+
+    /// Legacy leaves have no depth, so building a legacy set cannot fail.
+    const NO_CONFLICT: &str = "legacy leaves have no depth to conflict";
+
     /// Immutable Patricia node. Hashes and counts are stored so `root()` and
     /// `count()` are O(1) and untouched subtrees are never rehashed.
     ///
@@ -885,6 +1201,7 @@ pub mod causal {
         Leaf {
             key: Hash,
             hash: Hash,
+            event_depth: u64,
         },
         Branch {
             depth: u8,
@@ -958,9 +1275,9 @@ pub mod causal {
         /// The empty set. Requires an empty step list.
         Empty,
         /// The target itself.
-        Leaf { key: Hash },
+        Leaf { key: Hash, depth: u64 },
         /// A different leaf reached by the target's bits.
-        ForeignLeaf { key: Hash },
+        ForeignLeaf { key: Hash, depth: u64 },
         /// A branch the target diverged from above its split depth.
         DivergedBranch {
             depth: u8,
@@ -1000,28 +1317,64 @@ pub mod causal {
             key: &Hash,
             kind: CausalQueryKind,
         ) -> Result<Vec<u8>, MultiproofError> {
+            self.encode_with_format(key, kind, CausalFormat::Legacy)
+        }
+
+        /// Encodes this proof as a canonical MSC4511C v1 one-query
+        /// multiproof, including each leaf terminal's committed event depth.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MultiproofError`] when the proof is structurally invalid
+        /// or the query kind disagrees with the terminal.
+        pub fn encode_v1(
+            &self,
+            key: &Hash,
+            kind: CausalQueryKind,
+        ) -> Result<Vec<u8>, MultiproofError> {
+            self.encode_with_format(key, kind, CausalFormat::V1)
+        }
+
+        fn encode_with_format(
+            &self,
+            key: &Hash,
+            kind: CausalQueryKind,
+            format: CausalFormat,
+        ) -> Result<Vec<u8>, MultiproofError> {
             if self.steps.len() > CAUSAL_DEPTH {
                 return Err(MultiproofError::TooLarge);
             }
             let mut node = match self.terminal {
                 ProofTerminal::Empty => MultiproofNode::Empty,
-                ProofTerminal::Leaf { key: leaf_key } => {
+                ProofTerminal::Leaf {
+                    key: leaf_key,
+                    depth,
+                } => {
                     if kind != CausalQueryKind::Inclusion {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                     if leaf_key != *key {
                         return Err(MultiproofError::PrefixMismatch);
                     }
-                    MultiproofNode::Leaf { key: leaf_key }
+                    MultiproofNode::Leaf {
+                        key: leaf_key,
+                        depth: if format == CausalFormat::V1 { depth } else { 0 },
+                    }
                 }
-                ProofTerminal::ForeignLeaf { key: leaf_key } => {
+                ProofTerminal::ForeignLeaf {
+                    key: leaf_key,
+                    depth,
+                } => {
                     if kind != CausalQueryKind::NonInclusion {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                     if leaf_key == *key {
                         return Err(MultiproofError::PrefixMismatch);
                     }
-                    MultiproofNode::Leaf { key: leaf_key }
+                    MultiproofNode::Leaf {
+                        key: leaf_key,
+                        depth: if format == CausalFormat::V1 { depth } else { 0 },
+                    }
                 }
                 ProofTerminal::DivergedBranch {
                     depth,
@@ -1062,7 +1415,7 @@ pub mod causal {
                 queries: alloc::vec![MultiproofQuery { key: *key, kind }],
                 root: node,
             }
-            .encode()
+            .encode_with_format(format)
         }
 
         /// Decodes a one-query [`CausalMultiproof`] into a single-key proof.
@@ -1081,6 +1434,30 @@ pub mod causal {
             expected_key: &Hash,
             expected_kind: CausalQueryKind,
         ) -> Result<Self, MultiproofError> {
+            Self::decode_with_format(bytes, expected_key, expected_kind, CausalFormat::Legacy)
+        }
+
+        /// Decodes a canonical MSC4511C v1 one-query multiproof, reading each
+        /// leaf's committed event depth.
+        ///
+        /// # Errors
+        ///
+        /// Returns any [`MultiproofError`] from v1 multiproof decoding or a
+        /// query/claim mismatch.
+        pub fn decode_v1(
+            bytes: &[u8],
+            expected_key: &Hash,
+            expected_kind: CausalQueryKind,
+        ) -> Result<Self, MultiproofError> {
+            Self::decode_with_format(bytes, expected_key, expected_kind, CausalFormat::V1)
+        }
+
+        fn decode_with_format(
+            bytes: &[u8],
+            expected_key: &Hash,
+            expected_kind: CausalQueryKind,
+            format: CausalFormat,
+        ) -> Result<Self, MultiproofError> {
             if bytes.len() < 2 {
                 return Err(MultiproofError::Truncated);
             }
@@ -1093,7 +1470,7 @@ pub mod causal {
                 }
                 _ => return Err(MultiproofError::QueryMismatch),
             }
-            let proof = CausalMultiproof::decode(bytes)?;
+            let proof = CausalMultiproof::decode_with_format(bytes, format)?;
             let [query] = proof.queries.as_slice() else {
                 return Err(MultiproofError::QueryMismatch);
             };
@@ -1109,11 +1486,17 @@ pub mod causal {
             let terminal = loop {
                 match node {
                     MultiproofNode::Empty => break ProofTerminal::Empty,
-                    MultiproofNode::Leaf { key } => {
+                    MultiproofNode::Leaf { key, depth } => {
                         break if *key == *expected_key {
-                            ProofTerminal::Leaf { key: *key }
+                            ProofTerminal::Leaf {
+                                key: *key,
+                                depth: *depth,
+                            }
                         } else {
-                            ProofTerminal::ForeignLeaf { key: *key }
+                            ProofTerminal::ForeignLeaf {
+                                key: *key,
+                                depth: *depth,
+                            }
                         };
                     }
                     MultiproofNode::DivergedBranch {
@@ -1171,6 +1554,7 @@ pub mod causal {
         PrefixMismatch,
         ClaimMismatch,
         ParentMismatch,
+        InvalidLeafDepth,
     }
 
     impl fmt::Display for ProofError {
@@ -1185,6 +1569,7 @@ pub mod causal {
                 Self::PrefixMismatch => "proof terminal key or prefix mismatch",
                 Self::ClaimMismatch => "proof claim mismatch",
                 Self::ParentMismatch => "proof does not match the parent root or count",
+                Self::InvalidLeafDepth => "proof leaf depth is outside 1..=2^53-1",
             };
             f.write_str(message)
         }
@@ -1196,6 +1581,7 @@ pub mod causal {
     #[derive(Clone, Default)]
     pub struct CausalSet {
         root: Option<NodePtr>,
+        format: CausalFormat,
     }
 
     /// Returns the canonical root of the empty causal set.
@@ -1210,7 +1596,26 @@ pub mod causal {
         /// Runs in `O(1)` time and space.
         #[must_use]
         pub const fn empty() -> Self {
-            Self { root: None }
+            Self {
+                root: None,
+                format: CausalFormat::Legacy,
+            }
+        }
+
+        /// Creates the empty canonical MSC4511C causal set whose leaf hashes
+        /// include each event's depth.
+        #[must_use]
+        pub const fn empty_v1() -> Self {
+            Self {
+                root: None,
+                format: CausalFormat::V1,
+            }
+        }
+
+        /// Returns the leaf-hashing format of this set.
+        #[must_use]
+        pub const fn format(&self) -> CausalFormat {
+            self.format
         }
 
         /// Returns the committed root hash.
@@ -1278,19 +1683,68 @@ pub mod causal {
         ///
         /// Runs in `O(depth)` hashes and new nodes. For uniformly hashed keys
         /// `depth` is about `log2 n`; the format bound is 256.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a canonical v1 set, which requires
+        /// [`Self::insert_with_depth`].
         #[must_use]
         pub fn insert(&self, key: Hash) -> Self {
+            assert_eq!(
+                self.format,
+                CausalFormat::Legacy,
+                "canonical v1 causal sets require insert_with_depth"
+            );
+            let root = insert_node(self.root.clone(), key, 0, CausalFormat::Legacy);
             Self {
-                root: Some(insert_node(self.root.clone(), key)),
+                root: Some(root.expect(NO_CONFLICT)),
+                format: CausalFormat::Legacy,
             }
+        }
+
+        /// Returns a new canonical v1 set with `key` inserted at `depth`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalSetError`] if `depth` is out of range, or if `key` is
+        /// already present with a different depth.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `self` is not a v1 set.
+        pub fn insert_with_depth(&self, key: Hash, depth: u64) -> Result<Self, CausalSetError> {
+            assert_eq!(
+                self.format,
+                CausalFormat::V1,
+                "insert_with_depth requires a canonical v1 causal set"
+            );
+            if !(1..=crate::basespec::event_types::MAX_SAFE_JSON_INTEGER).contains(&depth) {
+                return Err(CausalSetError::InvalidDepth);
+            }
+            let root = insert_node(self.root.clone(), key, depth, CausalFormat::V1)?;
+            Ok(Self {
+                root: Some(root),
+                format: CausalFormat::V1,
+            })
         }
 
         /// Inserts `key` in place, returning whether the set changed.
         ///
         /// Runs in `O(depth)` hashes and new nodes, like [`Self::insert`].
+        ///
+        /// # Panics
+        ///
+        /// Panics on a canonical v1 set, which requires
+        /// [`Self::insert_with_depth`].
         pub fn insert_mut(&mut self, key: Hash) -> bool {
+            assert_eq!(
+                self.format,
+                CausalFormat::Legacy,
+                "canonical v1 causal sets require insert_with_depth"
+            );
             let before = self.count();
-            self.root = Some(insert_node(self.root.clone(), key));
+            let root = insert_node(self.root.clone(), key, 0, CausalFormat::Legacy);
+            self.root = Some(root.expect(NO_CONFLICT));
             self.count() != before
         }
 
@@ -1345,6 +1799,7 @@ pub mod causal {
             keys.dedup();
             Self {
                 root: build_sorted(&keys),
+                format: CausalFormat::Legacy,
             }
         }
 
@@ -1377,11 +1832,21 @@ pub mod causal {
             let terminal = loop {
                 match node {
                     None => break ProofTerminal::Empty,
-                    Some(Node::Leaf { key: leaf_key, .. }) => {
+                    Some(Node::Leaf {
+                        key: leaf_key,
+                        event_depth,
+                        ..
+                    }) => {
                         break if leaf_key == key {
-                            ProofTerminal::Leaf { key: *leaf_key }
+                            ProofTerminal::Leaf {
+                                key: *leaf_key,
+                                depth: *event_depth,
+                            }
                         } else {
-                            ProofTerminal::ForeignLeaf { key: *leaf_key }
+                            ProofTerminal::ForeignLeaf {
+                                key: *leaf_key,
+                                depth: *event_depth,
+                            }
                         };
                     }
                     Some(Node::Branch {
@@ -1426,10 +1891,42 @@ pub mod causal {
         /// Runs in `O(|A Δ B| · depth)` worst case, where `A Δ B` is the
         /// symmetric difference of the key sets. A union where one side is a
         /// subset stops as soon as it reaches an equal subtree.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a canonical v1 set, which requires [`Self::union_v1`].
         #[must_use]
         pub fn union(&self, other: &Self) -> Self {
+            Self::require_format(&[self, other], CausalFormat::Legacy);
             Self {
-                root: merge(self.root.clone(), other.root.clone()),
+                root: merge(self.root.clone(), other.root.clone()).expect(NO_CONFLICT),
+                format: CausalFormat::Legacy,
+            }
+        }
+
+        /// Returns the union of two canonical v1 sets, as [`Self::union`] does
+        /// for legacy sets.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalSetError::ConflictingDepth`] if the sets hold one key
+        /// with different depths.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a legacy set.
+        pub fn union_v1(&self, other: &Self) -> Result<Self, CausalSetError> {
+            Self::require_format(&[self, other], CausalFormat::V1);
+            Ok(Self {
+                root: merge(self.root.clone(), other.root.clone())?,
+                format: CausalFormat::V1,
+            })
+        }
+
+        /// The two layouts hash differently, so mixing them is a caller's bug.
+        fn require_format(sets: &[&Self], format: CausalFormat) {
+            for set in sets {
+                assert_eq!(set.format, format, "wrong causal set format for this call");
             }
         }
 
@@ -1442,33 +1939,70 @@ pub mod causal {
         /// Cost is about `k` times the nodes in which the `k` inputs differ.
         /// Deduplication keeps a shared base from being revisited, so the
         /// common shared-parent case approaches `O(depth)`.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a canonical v1 set, which requires [`Self::union_all_v1`].
         #[must_use]
         pub fn union_all(sets: &[Self]) -> Self {
-            match sets {
-                [] => Self::empty(),
-                [only] => Self {
-                    root: only.root.clone(),
-                },
-                [first, second] => Self {
-                    root: merge(first.root.clone(), second.root.clone()),
-                },
-                many => {
-                    let roots: Vec<NodePtr> =
-                        many.iter().filter_map(|set| set.root.clone()).collect();
-                    match roots.as_slice() {
-                        [] => Self::empty(),
-                        [root] => Self {
-                            root: Some(root.clone()),
-                        },
-                        [first, second] => Self {
-                            root: merge(Some(first.clone()), Some(second.clone())),
-                        },
-                        _ => Self {
-                            root: merge_many(&roots),
-                        },
-                    }
-                }
+            Self::require_format(&sets.iter().collect::<Vec<_>>(), CausalFormat::Legacy);
+            Self {
+                root: Self::merge_sets(sets).expect(NO_CONFLICT),
+                format: CausalFormat::Legacy,
             }
+        }
+
+        /// Unions several canonical v1 sets, as [`Self::union_all`] does for
+        /// legacy sets.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalSetError::ConflictingDepth`] if the sets hold one key
+        /// with different depths.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a legacy set.
+        pub fn union_all_v1(sets: &[Self]) -> Result<Self, CausalSetError> {
+            Self::require_format(&sets.iter().collect::<Vec<_>>(), CausalFormat::V1);
+            Ok(Self {
+                root: Self::merge_sets(sets)?,
+                format: CausalFormat::V1,
+            })
+        }
+
+        fn merge_sets(sets: &[Self]) -> Result<Option<NodePtr>, CausalSetError> {
+            if let [first, second] = sets {
+                return merge(first.root.clone(), second.root.clone());
+            }
+            let roots: Vec<NodePtr> = sets.iter().filter_map(|set| set.root.clone()).collect();
+            if roots.is_empty() {
+                return Ok(None);
+            }
+            merge_partition(&roots).map(Some)
+        }
+
+        /// Builds the causal set that MSC4511C requires of an event: the union
+        /// of its predecessors' sets, plus the predecessors themselves, each
+        /// with the depth it commits. With no predecessors it is the empty set.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalSetError`] if a depth is out of range, or if one key
+        /// would need two different depths.
+        ///
+        /// # Panics
+        ///
+        /// Panics on a legacy set.
+        pub fn from_predecessors_v1(
+            parents: &[Self],
+            predecessors: &[(Hash, u64)],
+        ) -> Result<Self, CausalSetError> {
+            predecessors
+                .iter()
+                .try_fold(Self::union_all_v1(parents)?, |set, (id, depth)| {
+                    set.insert_with_depth(*id, *depth)
+                })
         }
 
         /// Builds `⋃ (parent causal set ∪ {parent ID})` in one multiway merge.
@@ -1507,6 +2041,7 @@ pub mod causal {
         Empty,
         Leaf {
             key: Hash,
+            depth: u64,
         },
         Witness {
             hash: Hash,
@@ -1697,7 +2232,9 @@ pub mod causal {
         };
 
         match node {
-            Node::Leaf { key, .. } => {
+            Node::Leaf {
+                key, event_depth, ..
+            } => {
                 for query in queries {
                     let expected = if query.key == *key {
                         CausalQueryKind::Inclusion
@@ -1710,7 +2247,10 @@ pub mod causal {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                 }
-                Ok(MultiproofNode::Leaf { key: *key })
+                Ok(MultiproofNode::Leaf {
+                    key: *key,
+                    depth: *event_depth,
+                })
             }
             Node::Branch {
                 depth,
@@ -1782,6 +2322,7 @@ pub mod causal {
         Empty,
         Leaf {
             key: Hash,
+            depth: u64,
         },
         Witness {
             hash: Hash,
@@ -1834,6 +2375,7 @@ pub mod causal {
     fn validate_multiproof_node(
         node: &MultiproofNode,
         parent_depth: Option<usize>,
+        format: CausalFormat,
     ) -> Result<ValidatedNode, MultiproofError> {
         match node {
             MultiproofNode::Empty => {
@@ -1842,7 +2384,17 @@ pub mod causal {
                 }
                 Ok(ValidatedNode::Empty)
             }
-            MultiproofNode::Leaf { key } => Ok(ValidatedNode::Leaf { key: *key }),
+            MultiproofNode::Leaf { key, depth } => {
+                if format == CausalFormat::V1
+                    && !(1..=crate::basespec::event_types::MAX_SAFE_JSON_INTEGER).contains(depth)
+                {
+                    return Err(MultiproofError::InvalidDepth);
+                }
+                Ok(ValidatedNode::Leaf {
+                    key: *key,
+                    depth: *depth,
+                })
+            }
             MultiproofNode::Witness { hash, count } => {
                 if *count == 0 {
                     return Err(MultiproofError::ZeroCount);
@@ -1872,7 +2424,7 @@ pub mod causal {
                 parent_depth,
             ),
             MultiproofNode::InternalBranch { depth, left, right } => {
-                validate_internal(*depth, left, right, parent_depth)
+                validate_internal(*depth, left, right, parent_depth, format)
             }
         }
     }
@@ -1920,6 +2472,7 @@ pub mod causal {
         left: &MultiproofNode,
         right: &MultiproofNode,
         parent_depth: Option<usize>,
+        format: CausalFormat,
     ) -> Result<ValidatedNode, MultiproofError> {
         let depth_usize = usize::from(depth);
         if depth_usize >= CAUSAL_DEPTH {
@@ -1931,8 +2484,8 @@ pub mod causal {
             }
         }
 
-        let left_validated = validate_multiproof_node(left, Some(depth_usize))?;
-        let right_validated = validate_multiproof_node(right, Some(depth_usize))?;
+        let left_validated = validate_multiproof_node(left, Some(depth_usize), format)?;
+        let right_validated = validate_multiproof_node(right, Some(depth_usize), format)?;
 
         let mut prefix = None;
         if !left_validated.is_witness() {
@@ -1996,10 +2549,13 @@ pub mod causal {
         }
     }
 
-    fn hash_validated_node(node: &ValidatedNode) -> Result<(Hash, u64), MultiproofError> {
+    fn hash_validated_node(
+        node: &ValidatedNode,
+        format: CausalFormat,
+    ) -> Result<(Hash, u64), MultiproofError> {
         match node {
             ValidatedNode::Empty => Ok((EMPTY_HASH, 0)),
-            ValidatedNode::Leaf { key } => Ok((hash_parts(&[CAUSAL_LEAF_DST, key]), 1)),
+            ValidatedNode::Leaf { key, depth } => Ok((leaf_hash(key, *depth, format), 1)),
             ValidatedNode::Witness { hash, count } => Ok((*hash, *count)),
             ValidatedNode::DivergedBranch {
                 depth,
@@ -2027,8 +2583,8 @@ pub mod causal {
                 left,
                 right,
             } => {
-                let (left_hash, _) = hash_validated_node(left)?;
-                let (right_hash, _) = hash_validated_node(right)?;
+                let (left_hash, _) = hash_validated_node(left, format)?;
+                let (right_hash, _) = hash_validated_node(right, format)?;
                 let left_count = validated_count(left);
                 let right_count = validated_count(right);
                 let hash = branch_hash(
@@ -2068,11 +2624,34 @@ pub mod causal {
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
+        verify_multiproof_with_format(proof, root, count, CausalFormat::Legacy)
+    }
+
+    /// Verifies a canonical MSC4511C v1 multiproof against `root` and `count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError`] when the query list or proof tree violates
+    /// the proof shape, claim, depth, prefix, or count rules.
+    pub fn verify_multiproof_v1(
+        proof: &CausalMultiproof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, MultiproofError> {
+        verify_multiproof_with_format(proof, root, count, CausalFormat::V1)
+    }
+
+    fn verify_multiproof_with_format(
+        proof: &CausalMultiproof,
+        root: Hash,
+        count: u64,
+        format: CausalFormat,
+    ) -> Result<bool, MultiproofError> {
         validate_multiproof_queries(&proof.queries)?;
         check_multiproof_shape(&proof.root, proof.queries.len())?;
-        let validated = validate_multiproof_node(&proof.root, None)?;
+        let validated = validate_multiproof_node(&proof.root, None, format)?;
         check_multiproof_queries(&validated, &proof.queries, None)?;
-        let (hash, multiset_count) = hash_validated_node(&validated)?;
+        let (hash, multiset_count) = hash_validated_node(&validated, format)?;
         Ok(hash == root && multiset_count == count)
     }
 
@@ -2095,6 +2674,32 @@ pub mod causal {
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
+        verify_multiproof_queries_with_format(proof, expected, root, count, CausalFormat::Legacy)
+    }
+
+    /// Verifies a canonical MSC4511C v1 multiproof and binds it to the
+    /// caller's expected queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError::QueryMismatch`] on a different query set,
+    /// plus every structural, claim, depth, prefix, or count error.
+    pub fn verify_multiproof_queries_v1(
+        proof: &CausalMultiproof,
+        expected: &[MultiproofQuery],
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, MultiproofError> {
+        verify_multiproof_queries_with_format(proof, expected, root, count, CausalFormat::V1)
+    }
+
+    fn verify_multiproof_queries_with_format(
+        proof: &CausalMultiproof,
+        expected: &[MultiproofQuery],
+        root: Hash,
+        count: u64,
+        format: CausalFormat,
+    ) -> Result<bool, MultiproofError> {
         if expected.len() > MAX_MULTIPROOF_QUERIES {
             return Err(MultiproofError::TooManyQueries);
         }
@@ -2109,7 +2714,7 @@ pub mod causal {
         if proof.queries != expected {
             return Err(MultiproofError::QueryMismatch);
         }
-        verify_multiproof(proof, root, count)
+        verify_multiproof_with_format(proof, root, count, format)
     }
 
     /// Verifies a multiproof against a caller's key list.
@@ -2134,6 +2739,32 @@ pub mod causal {
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
+        verify_multiproof_for_keys_with_format(proof, keys, root, count, CausalFormat::Legacy)
+    }
+
+    /// Verifies a canonical MSC4511C v1 multiproof against the caller's key
+    /// list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError::QueryMismatch`] when the key list differs,
+    /// plus every structural, claim, depth, prefix, or count error.
+    pub fn verify_multiproof_for_keys_v1(
+        proof: &CausalMultiproof,
+        keys: &[Hash],
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, MultiproofError> {
+        verify_multiproof_for_keys_with_format(proof, keys, root, count, CausalFormat::V1)
+    }
+
+    fn verify_multiproof_for_keys_with_format(
+        proof: &CausalMultiproof,
+        keys: &[Hash],
+        root: Hash,
+        count: u64,
+        format: CausalFormat,
+    ) -> Result<bool, MultiproofError> {
         if keys.len() > MAX_MULTIPROOF_QUERIES {
             return Err(MultiproofError::TooManyQueries);
         }
@@ -2148,7 +2779,7 @@ pub mod causal {
         if proof.queries.iter().map(|query| query.key).ne(sorted) {
             return Err(MultiproofError::QueryMismatch);
         }
-        verify_multiproof(proof, root, count)
+        verify_multiproof_with_format(proof, root, count, format)
     }
 
     fn validate_multiproof_queries(queries: &[MultiproofQuery]) -> Result<(), MultiproofError> {
@@ -2391,26 +3022,35 @@ pub mod causal {
             }
         }
 
-        fn body_len(&self) -> usize {
+        fn body_len(&self, format: CausalFormat) -> usize {
             match self {
                 Self::Empty => 1,
-                Self::Leaf { .. } => 33,
+                Self::Leaf { .. } => {
+                    if format == CausalFormat::V1 {
+                        41
+                    } else {
+                        33
+                    }
+                }
                 Self::Witness { .. } => 41,
                 Self::DivergedBranch { depth, .. } => {
                     83_usize.saturating_add(usize::from(*depth).div_ceil(8))
                 }
                 Self::InternalBranch { left, right, .. } => 3_usize
-                    .saturating_add(left.body_len())
-                    .saturating_add(right.body_len()),
+                    .saturating_add(left.body_len(format))
+                    .saturating_add(right.body_len(format)),
             }
         }
 
-        fn write_to(&self, out: &mut Vec<u8>) {
+        fn write_to(&self, out: &mut Vec<u8>, format: CausalFormat) {
             match self {
                 Self::Empty => out.push(MP_TAG_EMPTY),
-                Self::Leaf { key } => {
+                Self::Leaf { key, depth } => {
                     out.push(MP_TAG_LEAF);
                     out.extend_from_slice(key);
+                    if format == CausalFormat::V1 {
+                        out.extend_from_slice(&depth.to_be_bytes());
+                    }
                 }
                 Self::Witness { hash, count } => {
                     out.push(MP_TAG_WITNESS);
@@ -2437,8 +3077,8 @@ pub mod causal {
                 Self::InternalBranch { depth, left, right } => {
                     out.push(MP_TAG_INTERNAL);
                     out.extend_from_slice(&u16::from(*depth).to_be_bytes());
-                    left.write_to(out);
-                    right.write_to(out);
+                    left.write_to(out, format);
+                    right.write_to(out, format);
                 }
             }
         }
@@ -2456,17 +3096,32 @@ pub mod causal {
         /// Returns [`MultiproofError`] when the query list is invalid or the
         /// tree exceeds the derived node or body caps.
         pub fn encode(&self) -> Result<Vec<u8>, MultiproofError> {
+            self.encode_with_format(CausalFormat::Legacy)
+        }
+
+        /// Encodes the proof in the canonical MSC4511C v1 wire format, with
+        /// each Leaf node followed by its u64be event depth.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MultiproofError`] when the query list is invalid, a leaf
+        /// depth is outside `1..=2^53-1`, or the tree exceeds its caps.
+        pub fn encode_v1(&self) -> Result<Vec<u8>, MultiproofError> {
+            self.encode_with_format(CausalFormat::V1)
+        }
+
+        fn encode_with_format(&self, format: CausalFormat) -> Result<Vec<u8>, MultiproofError> {
             validate_multiproof_queries(&self.queries)?;
             let query_count = self.queries.len();
             check_multiproof_shape(&self.root, query_count)?;
-            let validated = validate_multiproof_node(&self.root, None)?;
+            let validated = validate_multiproof_node(&self.root, None, format)?;
             check_multiproof_queries(&validated, &self.queries, None)?;
             let node_count = self.root.node_count();
             let max_nodes = MAX_MULTIPROOF_NODES_PER_QUERY.saturating_mul(query_count);
             if node_count > max_nodes {
                 return Err(MultiproofError::TooLarge);
             }
-            let body_len = self.root.body_len();
+            let body_len = self.root.body_len(format);
             let max_body = MAX_MULTIPROOF_BODY_PER_QUERY.saturating_mul(query_count);
             if body_len > max_body {
                 return Err(MultiproofError::TooLarge);
@@ -2487,7 +3142,7 @@ pub mod causal {
             let node_count_u32 =
                 u32::try_from(node_count).map_err(|_| MultiproofError::TooLarge)?;
             out.extend_from_slice(&node_count_u32.to_be_bytes());
-            self.root.write_to(&mut out);
+            self.root.write_to(&mut out, format);
             Ok(out)
         }
 
@@ -2503,6 +3158,21 @@ pub mod causal {
         /// a tree that fails the same query-routing, minimality, divergence,
         /// and claim checks that [`Self::encode`] enforces.
         pub fn decode(bytes: &[u8]) -> Result<Self, MultiproofError> {
+            Self::decode_with_format(bytes, CausalFormat::Legacy)
+        }
+
+        /// Decodes the canonical MSC4511C v1 wire format, reading an event
+        /// depth after every Leaf key.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MultiproofError`] for malformed headers, tags, lengths,
+        /// depths, prefixes, counts, node counts, or trailing bytes.
+        pub fn decode_v1(bytes: &[u8]) -> Result<Self, MultiproofError> {
+            Self::decode_with_format(bytes, CausalFormat::V1)
+        }
+
+        fn decode_with_format(bytes: &[u8], format: CausalFormat) -> Result<Self, MultiproofError> {
             let mut reader = ByteReader::new(bytes);
             let query_count = usize::from(reader.read_u16()?);
             let max_queries = MAX_MULTIPROOF_QUERIES;
@@ -2550,6 +3220,7 @@ pub mod causal {
                 declared_nodes,
                 query_count,
                 None,
+                format,
             )?;
             let max_internals = MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count);
             if counts.terminals > query_count || counts.internals > max_internals {
@@ -2561,7 +3232,7 @@ pub mod causal {
             if reader.pos != bytes.len() {
                 return Err(MultiproofError::TrailingBytes);
             }
-            let validated = validate_multiproof_node(&root, None)?;
+            let validated = validate_multiproof_node(&root, None, format)?;
             check_multiproof_queries(&validated, &queries, None)?;
             Ok(Self { queries, root })
         }
@@ -2713,6 +3384,9 @@ pub mod causal {
     ///
     /// Returns [`UnionWitnessError`] when the inputs are empty, a predecessor
     /// contains its own ID, or a key cannot be attributed to a maximal set.
+    /// Canonical v1 sets are refused with
+    /// [`UnionWitnessError::InconsistentBuild`]: this witness has no place for
+    /// the depths that their leaves commit.
     pub fn build_union_witness(
         predecessors: &[(Hash, CausalSet)],
     ) -> Result<UnionWitness, UnionWitnessError> {
@@ -2796,6 +3470,9 @@ pub mod causal {
         ordered.sort_by_key(|(id, _)| *id);
         ordered.dedup_by_key(|(id, _)| *id);
         for (id, set) in &ordered {
+            if set.format != CausalFormat::Legacy {
+                return Err(UnionWitnessError::InconsistentBuild);
+            }
             if set.contains(id) {
                 return Err(UnionWitnessError::SelfContainedPredecessor);
             }
@@ -3247,6 +3924,7 @@ pub mod causal {
         limit: usize,
         query_count: usize,
         parent_depth: Option<usize>,
+        format: CausalFormat,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
         if *parsed_nodes >= limit {
             return Err(MultiproofError::NodeCountMismatch);
@@ -3274,8 +3952,13 @@ pub mod causal {
                     return Err(MultiproofError::TooLarge);
                 }
                 let key = reader.read_hash()?;
+                let depth = if format == CausalFormat::V1 {
+                    reader.read_u64()?
+                } else {
+                    0
+                };
                 Ok((
-                    MultiproofNode::Leaf { key },
+                    MultiproofNode::Leaf { key, depth },
                     ParsedMeta {
                         known_bits: CAUSAL_DEPTH,
                         prefix: key,
@@ -3321,6 +4004,7 @@ pub mod causal {
                     limit,
                     query_count,
                     parent_depth,
+                    format,
                 )
             }
             _ => Err(MultiproofError::InvalidTag),
@@ -3381,6 +4065,7 @@ pub mod causal {
         limit: usize,
         query_count: usize,
         parent_depth: Option<usize>,
+        format: CausalFormat,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
         let depth = usize::from(reader.read_u16()?);
         if depth >= CAUSAL_DEPTH {
@@ -3398,6 +4083,7 @@ pub mod causal {
             limit,
             query_count,
             Some(depth),
+            format,
         )?;
         let (right, right_meta) = parse_multiproof_node(
             reader,
@@ -3406,6 +4092,7 @@ pub mod causal {
             limit,
             query_count,
             Some(depth),
+            format,
         )?;
 
         let mut prefix = None;
@@ -3510,9 +4197,27 @@ pub mod causal {
         }
     }
 
+    fn leaf_hash(key: &Hash, event_depth: u64, format: CausalFormat) -> Hash {
+        match format {
+            CausalFormat::Legacy => hash_parts(&[CAUSAL_LEAF_DST, key]),
+            CausalFormat::V1 => {
+                let depth = event_depth.to_be_bytes();
+                hash_parts(&[CAUSAL_LEAF_DST, key, &depth])
+            }
+        }
+    }
+
+    fn leaf_node_with_format(key: Hash, event_depth: u64, format: CausalFormat) -> NodePtr {
+        let hash = leaf_hash(&key, event_depth, format);
+        Arc::new(Node::Leaf {
+            key,
+            hash,
+            event_depth,
+        })
+    }
+
     fn leaf_node(key: Hash) -> NodePtr {
-        let hash = hash_parts(&[CAUSAL_LEAF_DST, &key]);
-        Arc::new(Node::Leaf { key, hash })
+        leaf_node_with_format(key, 0, CausalFormat::Legacy)
     }
 
     fn collect_keys(node: &Node, out: &mut Vec<Hash>) {
@@ -3725,22 +4430,35 @@ pub mod causal {
         Arc::ptr_eq(a, b) || (a.count() == b.count() && a.hash() == b.hash())
     }
 
-    fn insert_node(node: Option<NodePtr>, key: Hash) -> NodePtr {
+    fn insert_node(
+        node: Option<NodePtr>,
+        key: Hash,
+        event_depth: u64,
+        format: CausalFormat,
+    ) -> Result<NodePtr, CausalSetError> {
         let Some(node) = node else {
-            return leaf_node(key);
+            return Ok(leaf_node_with_format(key, event_depth, format));
         };
         match &*node {
-            Node::Leaf { key: existing, .. } => {
+            Node::Leaf {
+                key: existing,
+                event_depth: existing_depth,
+                ..
+            } => {
                 let existing = *existing;
                 if existing == key {
-                    return node;
+                    if format == CausalFormat::V1 && *existing_depth != event_depth {
+                        return Err(CausalSetError::ConflictingDepth);
+                    }
+                    return Ok(node);
                 }
                 let depth = first_differing_bit(&existing, &key);
                 let prefix = mask_prefix(&key, depth);
                 // Reuse the existing leaf's `Arc`; rebuilding it would rehash
                 // the leaf and break snapshot sharing.
-                let (left, right) = ordered(node, leaf_node(key), depth);
-                branch_node(depth, prefix, left, right)
+                let (left, right) =
+                    ordered(node, leaf_node_with_format(key, event_depth, format), depth);
+                Ok(branch_node(depth, prefix, left, right))
             }
             Node::Branch {
                 depth,
@@ -3752,14 +4470,17 @@ pub mod causal {
                 let depth_usize = usize::from(*depth);
                 if let Some(new_depth) = first_differing_prefix_bit(&key, prefix, depth_usize) {
                     let new_prefix = mask_prefix(&key, new_depth);
-                    let (new_left, new_right) =
-                        ordered(Arc::clone(&node), leaf_node(key), new_depth);
-                    return branch_node(new_depth, new_prefix, new_left, new_right);
+                    let (new_left, new_right) = ordered(
+                        Arc::clone(&node),
+                        leaf_node_with_format(key, event_depth, format),
+                        new_depth,
+                    );
+                    return Ok(branch_node(new_depth, new_prefix, new_left, new_right));
                 }
                 let side = key_bit(&key, depth_usize);
                 let old_child = if side == 0 { left } else { right };
-                let new_child = insert_node(Some(Arc::clone(old_child)), key);
-                replace_child(&node, side, new_child)
+                let new_child = insert_node(Some(Arc::clone(old_child)), key, event_depth, format)?;
+                Ok(replace_child(&node, side, new_child))
             }
         }
     }
@@ -3788,12 +4509,10 @@ pub mod causal {
         branch_node(usize::from(*depth), *prefix, new_left, new_right)
     }
 
-    fn merge(a: Option<NodePtr>, b: Option<NodePtr>) -> Option<NodePtr> {
+    fn merge(a: Option<NodePtr>, b: Option<NodePtr>) -> Result<Option<NodePtr>, CausalSetError> {
         match (a, b) {
-            (None, None) => None,
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (Some(a), Some(b)) => Some(merge_nodes(a, b)),
+            (Some(a), Some(b)) => merge_nodes(a, b).map(Some),
+            (a, b) => Ok(a.or(b)),
         }
     }
 
@@ -3814,19 +4533,19 @@ pub mod causal {
 
     /// Merges one non-empty partition, using the zero-allocation binary path
     /// when deduplication has reduced it to one or two subtrees.
-    fn merge_partition(roots: &[NodePtr]) -> NodePtr {
+    fn merge_partition(roots: &[NodePtr]) -> Result<NodePtr, CausalSetError> {
         match roots {
             [] => unreachable!("empty merge partition"),
-            [only] => only.clone(),
+            [only] => Ok(only.clone()),
             [a, b] => merge_nodes(a.clone(), b.clone()),
-            many => merge_many(many).expect("non-empty merge partition"),
+            [first, ..] => merge_many(first, roots),
         }
     }
 
-    fn merge_many(roots: &[NodePtr]) -> Option<NodePtr> {
-        let first = roots.first()?;
+    /// Merges `roots`, of which `first` is the first.
+    fn merge_many(first: &NodePtr, roots: &[NodePtr]) -> Result<NodePtr, CausalSetError> {
         if roots.iter().skip(1).all(|root| same(first, root)) {
-            return Some(first.clone());
+            return Ok(first.clone());
         }
 
         let min_depth = roots
@@ -3841,9 +4560,10 @@ pub mod causal {
             .min();
         let depth = divergence.unwrap_or(min_depth);
         if depth == CAUSAL_DEPTH {
-            // All roots are leaves. Distinct leaf keys must have diverged
-            // above, so this is the duplicate-key/equal-root case.
-            return Some(first.clone());
+            // Every root is a leaf, and distinct keys would have diverged
+            // above. So these are leaves for one key which are not all the
+            // same, which means that their depths differ.
+            return Err(CausalSetError::ConflictingDepth);
         }
 
         let mut left_roots = Vec::with_capacity(roots.len());
@@ -3864,33 +4584,34 @@ pub mod causal {
         }
         debug_assert!(!left_roots.is_empty() && !right_roots.is_empty());
 
-        let left = merge_partition(&left_roots);
-        let right = merge_partition(&right_roots);
+        let left = merge_partition(&left_roots)?;
+        let right = merge_partition(&right_roots)?;
 
         if maximum_count_root.split_depth() == depth
             && same(&left, maximum_count_root.left())
             && same(&right, maximum_count_root.right())
         {
-            return Some(maximum_count_root.clone());
+            return Ok(maximum_count_root.clone());
         }
 
         let prefix = mask_prefix(&node_prefix(first), depth);
-        Some(branch_node(depth, prefix, left, right))
+        Ok(branch_node(depth, prefix, left, right))
     }
 
-    fn merge_nodes(a: NodePtr, b: NodePtr) -> NodePtr {
+    fn merge_nodes(a: NodePtr, b: NodePtr) -> Result<NodePtr, CausalSetError> {
         if same(&a, &b) {
-            return a;
+            return Ok(a);
         }
 
         if let (Node::Leaf { key: ka, .. }, Node::Leaf { key: kb, .. }) = (&*a, &*b) {
             if ka == kb {
-                return a;
+                // With equal depths these would be the same leaf.
+                return Err(CausalSetError::ConflictingDepth);
             }
             let depth = first_differing_bit(ka, kb);
             let prefix = mask_prefix(ka, depth);
             let (left, right) = ordered(a, b, depth);
-            return branch_node(depth, prefix, left, right);
+            return Ok(branch_node(depth, prefix, left, right));
         }
 
         let da = a.split_depth();
@@ -3899,36 +4620,49 @@ pub mod causal {
         if let Some(depth) = first_differing_node_bit(&a, &b, limit) {
             let prefix = mask_prefix_of(&a, depth);
             let (left, right) = ordered(a, b, depth);
-            return branch_node(depth, prefix, left, right);
+            return Ok(branch_node(depth, prefix, left, right));
         }
 
         if da < db {
             let side = b.prefix_bit(da);
             let old_child = Arc::clone(if side == 0 { a.left() } else { a.right() });
-            let new_child = merge_nodes(old_child, Arc::clone(&b));
-            return replace_child(&a, side, new_child);
+            let new_child = merge_nodes(old_child, Arc::clone(&b))?;
+            return Ok(replace_child(&a, side, new_child));
         }
 
         if db < da {
             let side = a.prefix_bit(db);
             let old_child = Arc::clone(if side == 0 { b.left() } else { b.right() });
-            let new_child = merge_nodes(Arc::clone(&a), old_child);
-            return replace_child(&b, side, new_child);
+            let new_child = merge_nodes(Arc::clone(&a), old_child)?;
+            return Ok(replace_child(&b, side, new_child));
         }
 
         // Equal depths with the same prefix: merge both children pairwise.
-        let left = merge_nodes(Arc::clone(a.left()), Arc::clone(b.left()));
-        let right = merge_nodes(Arc::clone(a.right()), Arc::clone(b.right()));
+        let left = merge_nodes(Arc::clone(a.left()), Arc::clone(b.left()))?;
+        let right = merge_nodes(Arc::clone(a.right()), Arc::clone(b.right()))?;
         if same(&left, a.left()) && same(&right, a.right()) {
-            return a;
+            return Ok(a);
         }
         if same(&left, b.left()) && same(&right, b.right()) {
-            return b;
+            return Ok(b);
         }
         let Node::Branch { depth, prefix, .. } = &*a else {
             unreachable!("equal split depths on leaves");
         };
-        branch_node(usize::from(*depth), *prefix, left, right)
+        Ok(branch_node(usize::from(*depth), *prefix, left, right))
+    }
+
+    fn terminal_leaf_commitment(
+        key: &Hash,
+        depth: u64,
+        format: CausalFormat,
+    ) -> Result<(Hash, u64), ProofError> {
+        if format == CausalFormat::V1
+            && !(1..=crate::basespec::event_types::MAX_SAFE_JSON_INTEGER).contains(&depth)
+        {
+            return Err(ProofError::InvalidLeafDepth);
+        }
+        Ok((leaf_hash(key, depth, format), 1))
     }
 
     /// Validates a proof terminal and returns its `(hash, count)`.
@@ -3936,6 +4670,7 @@ pub mod causal {
         key: &Hash,
         terminal: ProofTerminal,
         parent_depth: Option<usize>,
+        format: CausalFormat,
     ) -> Result<(Hash, u64), ProofError> {
         match terminal {
             ProofTerminal::Empty => {
@@ -3944,13 +4679,19 @@ pub mod causal {
                 }
                 Ok((EMPTY_HASH, 0))
             }
-            ProofTerminal::Leaf { key: leaf_key } => {
+            ProofTerminal::Leaf {
+                key: leaf_key,
+                depth,
+            } => {
                 if leaf_key != *key {
                     return Err(ProofError::PrefixMismatch);
                 }
-                Ok((hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1))
+                terminal_leaf_commitment(&leaf_key, depth, format)
             }
-            ProofTerminal::ForeignLeaf { key: leaf_key } => {
+            ProofTerminal::ForeignLeaf {
+                key: leaf_key,
+                depth,
+            } => {
                 if leaf_key == *key {
                     return Err(ProofError::PrefixMismatch);
                 }
@@ -3959,7 +4700,7 @@ pub mod causal {
                         return Err(ProofError::PrefixMismatch);
                     }
                 }
-                Ok((hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1))
+                terminal_leaf_commitment(&leaf_key, depth, format)
             }
             ProofTerminal::DivergedBranch {
                 depth,
@@ -4023,6 +4764,34 @@ pub mod causal {
         root: Hash,
         count: u64,
     ) -> Result<bool, ProofError> {
+        verify_proof_with_format(key, expected, proof, root, count, CausalFormat::Legacy)
+    }
+
+    /// Verifies a canonical MSC4511C single-key proof whose leaf terminal
+    /// carries the event depth and hashes `causal_leaf(key, depth)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the proof is malformed or claims the
+    /// opposite inclusion outcome.
+    pub fn verify_proof_v1(
+        key: &Hash,
+        expected: CausalQueryKind,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        verify_proof_with_format(key, expected, proof, root, count, CausalFormat::V1)
+    }
+
+    fn verify_proof_with_format(
+        key: &Hash,
+        expected: CausalQueryKind,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+        format: CausalFormat,
+    ) -> Result<bool, ProofError> {
         let mut previous_depth = None;
         for step in &proof.steps {
             if step.sibling_count == 0 {
@@ -4035,7 +4804,8 @@ pub mod causal {
         }
 
         let parent_depth = proof.steps.last().map(|step| usize::from(step.depth));
-        let (mut hash, mut current_count) = terminal_commitment(key, proof.terminal, parent_depth)?;
+        let (mut hash, mut current_count) =
+            terminal_commitment(key, proof.terminal, parent_depth, format)?;
 
         for step in proof.steps.iter().rev() {
             let depth = usize::from(step.depth);
@@ -4097,17 +4867,63 @@ pub mod causal {
         parent_root: Hash,
         parent_count: u64,
     ) -> Result<(Hash, u64), ProofError> {
-        if !verify_proof(
+        apply_insert_with_format(
+            key,
+            0,
+            proof,
+            parent_root,
+            parent_count,
+            CausalFormat::Legacy,
+        )
+    }
+
+    /// Applies a canonical v1 non-inclusion proof by inserting `key` at
+    /// `event_depth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the proof, expected insertion depth, or
+    /// parent commitment does not validate.
+    pub fn apply_insert_v1(
+        key: &Hash,
+        event_depth: u64,
+        proof: &CausalProof,
+        parent_root: Hash,
+        parent_count: u64,
+    ) -> Result<(Hash, u64), ProofError> {
+        if !(1..=crate::basespec::event_types::MAX_SAFE_JSON_INTEGER).contains(&event_depth) {
+            return Err(ProofError::InvalidLeafDepth);
+        }
+        apply_insert_with_format(
+            key,
+            event_depth,
+            proof,
+            parent_root,
+            parent_count,
+            CausalFormat::V1,
+        )
+    }
+
+    fn apply_insert_with_format(
+        key: &Hash,
+        event_depth: u64,
+        proof: &CausalProof,
+        parent_root: Hash,
+        parent_count: u64,
+        format: CausalFormat,
+    ) -> Result<(Hash, u64), ProofError> {
+        if !verify_proof_with_format(
             key,
             CausalQueryKind::NonInclusion,
             proof,
             parent_root,
             parent_count,
+            format,
         )? {
             return Err(ProofError::ParentMismatch);
         }
 
-        let (mut hash, mut count) = inserted_terminal(key, proof.terminal)?;
+        let (mut hash, mut count) = inserted_terminal(key, event_depth, proof.terminal, format)?;
         for step in proof.steps.iter().rev() {
             let depth = usize::from(step.depth);
             let total = count
@@ -4206,7 +5022,7 @@ pub mod causal {
                 let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
                 build_batch_subtree(&mut items)
             }
-            MultiproofNode::Leaf { key } => {
+            MultiproofNode::Leaf { key, .. } => {
                 if keys.contains(key) {
                     return Err(MultiproofError::ClaimMismatch);
                 }
@@ -4287,7 +5103,7 @@ pub mod causal {
     /// Any key-like bit string under a pruned node, for its branch prefix.
     fn multiproof_representative(node: &MultiproofNode) -> Option<Hash> {
         match node {
-            MultiproofNode::Leaf { key } => Some(*key),
+            MultiproofNode::Leaf { key, .. } => Some(*key),
             MultiproofNode::DivergedBranch { prefix, .. } => Some(*prefix),
             MultiproofNode::InternalBranch { left, right, .. } => {
                 multiproof_representative(left).or_else(|| multiproof_representative(right))
@@ -4337,30 +5153,29 @@ pub mod causal {
     }
 
     /// Replaces a non-inclusion terminal with the branch that adds `key`.
-    fn inserted_terminal(key: &Hash, terminal: ProofTerminal) -> Result<(Hash, u64), ProofError> {
-        let new_leaf_hash = hash_parts(&[CAUSAL_LEAF_DST, key]);
+    fn inserted_terminal(
+        key: &Hash,
+        event_depth: u64,
+        terminal: ProofTerminal,
+        format: CausalFormat,
+    ) -> Result<(Hash, u64), ProofError> {
+        let new_leaf_hash = leaf_hash(key, event_depth, format);
         match terminal {
             ProofTerminal::Empty => Ok((new_leaf_hash, 1)),
-            ProofTerminal::ForeignLeaf { key: foreign } => {
+            ProofTerminal::ForeignLeaf {
+                key: foreign,
+                depth: foreign_depth,
+            } => {
                 if foreign == *key {
                     return Err(ProofError::PrefixMismatch);
                 }
                 let depth = first_differing_bit(&foreign, key);
+                let foreign_hash = leaf_hash(&foreign, foreign_depth, format);
                 let (left_hash, left_count, right_hash, right_count) =
                     if key_bit(&foreign, depth) == 0 {
-                        (
-                            hash_parts(&[CAUSAL_LEAF_DST, &foreign]),
-                            1,
-                            new_leaf_hash,
-                            1,
-                        )
+                        (foreign_hash, 1, new_leaf_hash, 1)
                     } else {
-                        (
-                            new_leaf_hash,
-                            1,
-                            hash_parts(&[CAUSAL_LEAF_DST, &foreign]),
-                            1,
-                        )
+                        (new_leaf_hash, 1, foreign_hash, 1)
                     };
                 Ok((
                     branch_hash(
@@ -4450,6 +5265,34 @@ pub mod causal {
         count: u64,
     ) -> Result<bool, ProofError> {
         verify_proof(key, CausalQueryKind::NonInclusion, proof, root, count)
+    }
+
+    /// Verifies a canonical MSC4511C inclusion proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] for malformed proofs or opposite claims.
+    pub fn verify_causal_inclusion_v1(
+        key: &Hash,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        verify_proof_v1(key, CausalQueryKind::Inclusion, proof, root, count)
+    }
+
+    /// Verifies a canonical MSC4511C non-inclusion proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] for malformed proofs or opposite claims.
+    pub fn verify_causal_non_inclusion_v1(
+        key: &Hash,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        verify_proof_v1(key, CausalQueryKind::NonInclusion, proof, root, count)
     }
 
     /// Builds the canonical trie from a sorted, deduplicated key slice.
@@ -5111,7 +5954,10 @@ pub mod causal {
                         key: ancestor_a,
                         kind: CausalQueryKind::Inclusion,
                     }],
-                    root: MultiproofNode::Leaf { key: ancestor_a },
+                    root: MultiproofNode::Leaf {
+                        key: ancestor_a,
+                        depth: 0,
+                    },
                 },
             });
             assert_eq!(
@@ -5522,7 +6368,7 @@ pub mod causal {
             other[31] ^= 1;
             let foreign_as_inclusion = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::ForeignLeaf { key },
+                terminal: ProofTerminal::ForeignLeaf { key, depth: 0 },
             };
             assert_eq!(
                 foreign_as_inclusion
@@ -5532,7 +6378,10 @@ pub mod causal {
             );
             let leaf_as_non_inclusion = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::Leaf { key: other },
+                terminal: ProofTerminal::Leaf {
+                    key: other,
+                    depth: 0,
+                },
             };
             assert_eq!(
                 leaf_as_non_inclusion
@@ -5543,7 +6392,10 @@ pub mod causal {
 
             let wrong_leaf_key = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::Leaf { key: other },
+                terminal: ProofTerminal::Leaf {
+                    key: other,
+                    depth: 0,
+                },
             };
             assert_eq!(
                 wrong_leaf_key
@@ -5553,7 +6405,7 @@ pub mod causal {
             );
             let self_foreign = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::ForeignLeaf { key },
+                terminal: ProofTerminal::ForeignLeaf { key, depth: 0 },
             };
             assert_eq!(
                 self_foreign
@@ -5589,7 +6441,7 @@ pub mod causal {
                 sibling_hash: zero,
                 sibling_count: 1,
             };
-            let leaf = ProofTerminal::Leaf { key };
+            let leaf = ProofTerminal::Leaf { key, depth: 0 };
             let check = |proof: &CausalProof| {
                 verify_proof(&key, CausalQueryKind::NonInclusion, proof, EMPTY_HASH, 0).unwrap_err()
             };
@@ -5656,7 +6508,7 @@ pub mod causal {
 
             let foreign_equals_target = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::ForeignLeaf { key },
+                terminal: ProofTerminal::ForeignLeaf { key, depth: 0 },
             };
             assert_eq!(check(&foreign_equals_target), ProofError::PrefixMismatch);
 
@@ -5664,7 +6516,10 @@ pub mod causal {
             other[0] ^= 1;
             let leaf_mismatch = CausalProof {
                 steps: vec![],
-                terminal: ProofTerminal::Leaf { key: other },
+                terminal: ProofTerminal::Leaf {
+                    key: other,
+                    depth: 0,
+                },
             };
             assert_eq!(check(&leaf_mismatch), ProofError::PrefixMismatch);
         }
@@ -5723,7 +6578,10 @@ pub mod causal {
             let foreign_proof = one.prove(&adjacent);
             assert_eq!(
                 foreign_proof.terminal,
-                ProofTerminal::ForeignLeaf { key: member }
+                ProofTerminal::ForeignLeaf {
+                    key: member,
+                    depth: 0
+                }
             );
             assert_eq!(
                 apply_insert(&adjacent, &foreign_proof, one.root(), one.count()).unwrap(),
@@ -5781,7 +6639,10 @@ pub mod causal {
                     sibling_hash,
                     sibling_count,
                 }],
-                terminal: ProofTerminal::ForeignLeaf { key: foreign },
+                terminal: ProofTerminal::ForeignLeaf {
+                    key: foreign,
+                    depth: 0,
+                },
             };
             assert_eq!(
                 apply_insert(&key, &proof, parent_root, u64::MAX).unwrap_err(),
@@ -5893,7 +6754,13 @@ pub mod causal {
                     },
                 ])
                 .unwrap();
-            assert_eq!(proof.root, MultiproofNode::Leaf { key: member });
+            assert_eq!(
+                proof.root,
+                MultiproofNode::Leaf {
+                    key: member,
+                    depth: 0
+                }
+            );
             assert!(verify_multiproof(&proof, one.root(), one.count()).unwrap());
         }
 
@@ -5980,7 +6847,10 @@ pub mod causal {
                 }],
                 root: MultiproofNode::InternalBranch {
                     depth: 8,
-                    left: Box::new(MultiproofNode::Leaf { key: member }),
+                    left: Box::new(MultiproofNode::Leaf {
+                        key: member,
+                        depth: 0,
+                    }),
                     right: Box::new(witness),
                 },
             };
@@ -6009,8 +6879,14 @@ pub mod causal {
                 ],
                 root: MultiproofNode::InternalBranch {
                     depth: 8,
-                    left: Box::new(MultiproofNode::Leaf { key: left }),
-                    right: Box::new(MultiproofNode::Leaf { key: right }),
+                    left: Box::new(MultiproofNode::Leaf {
+                        key: left,
+                        depth: 0,
+                    }),
+                    right: Box::new(MultiproofNode::Leaf {
+                        key: right,
+                        depth: 0,
+                    }),
                 },
             };
             assert_eq!(proof.encode().unwrap_err(), MultiproofError::PrefixMismatch);

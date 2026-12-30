@@ -6,6 +6,7 @@ spec/
 tests/resolve/fixtures/
 tests/critique_data/
 tests/fixtures/
+tests/vectors/
 .mypy_cache/
 .claude*
 docs/chats/

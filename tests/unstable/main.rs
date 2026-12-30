@@ -11,7 +11,11 @@
 mod utils;
 
 mod test_causal;
+mod test_causal_v1;
 mod test_causal_vectors;
+mod test_conformance;
+mod test_events;
 mod test_merkle;
+mod test_proofs;
 mod test_room_version_rules;
 mod test_semilattice;

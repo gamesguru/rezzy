@@ -669,7 +669,10 @@ fn build_apply_insert_cases() -> Vec<Case> {
                 sibling_hash,
                 sibling_count,
             }],
-            terminal: ProofTerminal::ForeignLeaf { key: foreign },
+            terminal: ProofTerminal::ForeignLeaf {
+                key: foreign,
+                depth: 0,
+            },
         };
         let encoded = proof
             .encode(&absent, CausalQueryKind::NonInclusion)

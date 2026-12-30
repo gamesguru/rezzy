@@ -13,4 +13,9 @@ anc = "anc"
 extend-ignore-re = ['"tru",', '"nulll",']
 
 [files]
-extend-exclude = ["tests/critique_data/**", "tests/fixtures/**"]
+# Test vectors hold hashes and base64. A "corrected" one is a wrong vector.
+extend-exclude = [
+    "tests/critique_data/**",
+    "tests/fixtures/**",
+    "tests/vectors/**",
+]
