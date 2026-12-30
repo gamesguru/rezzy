@@ -4453,10 +4453,10 @@ mod canonical_parity_tests {
             "9007199254740992",
         ] {
             let n = crate::json::Value::parse(text).unwrap();
-            let crate::json::Value::Number(n) = n else {
+            let crate::json::Value::Number(n) = &n else {
                 panic!("not a number")
             };
-            assert!(validate_canonical_number(&n).is_err(), "accepted {text}");
+            assert!(validate_canonical_number(n).is_err(), "accepted {text}");
         }
         let ok = crate::json::Number::from(9_007_199_254_740_991_u64);
         assert!(validate_canonical_number(&ok).is_ok());

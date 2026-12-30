@@ -3576,7 +3576,7 @@ mod tests {
         let (accepted, rejected) =
             check_auth_chain(&[create], &RoomState::new(), StateResVersion::V2_1);
         assert_eq!(accepted, vec!["$create"]);
-        assert!(rejected.is_empty());
+        assert_eq!(rejected, Vec::new());
     }
 
     /// Coverage: `apply_authorized_redactions` — self-redaction no-op (line 1279).

@@ -708,7 +708,7 @@ fn verify_subtree_keys(
         return Err(TransportError::BadResponse);
     }
     let mut entries: Vec<CausalKeyDepth> = Vec::with_capacity(data.len() / 40);
-    for row in data.chunks_exact(40) {
+    for row in data.as_chunks::<40>().0 {
         let mut key = [0_u8; 32];
         key.copy_from_slice(&row[..32]);
         let depth = u64::from_be_bytes(row[32..40].try_into().unwrap_or([0; 8]));

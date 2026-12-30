@@ -280,7 +280,7 @@ fn rejected_same_domain_redaction_is_not_applied() {
     rejected.rejected = true;
     let mut batch = vec![target_member(), rejected];
     let report = apply_authorized_redactions(&mut batch, &after_ban, StateResVersion::V2_1, "12");
-    assert!(report.applied.is_empty());
+    assert_eq!(report.applied, Vec::new());
     let target = batch
         .iter()
         .find(|event| event.event_id == "$old_member")

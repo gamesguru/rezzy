@@ -46,6 +46,6 @@ fn authorized_redaction_uses_selected_room_rules() {
         rezzy::StateResVersion::V2,
         "org.matrix.msc3389.10",
     );
-    assert!(report.applied.is_empty());
+    assert_eq!(report.applied, Vec::new());
     assert_eq!(stable[0].content["body"], "hello");
 }

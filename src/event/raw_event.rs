@@ -378,8 +378,8 @@ pub fn discover_envelope_spans(input: &[u8]) -> Result<EnvelopeSpans, TokenizerE
             let head_spans = discover_array_spans(raw_value)?;
             for span in head_spans {
                 let raw_item = &raw_value[span.start..span.end];
-                if let Ok(JsonValue::String(s)) = JsonValue::parse_bytes(raw_item) {
-                    result.heads.push(s);
+                if let Ok(JsonValue::String(s)) = JsonValue::parse_bytes(raw_item).as_ref() {
+                    result.heads.push(s.clone());
                 }
             }
         }

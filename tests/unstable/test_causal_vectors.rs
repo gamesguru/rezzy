@@ -914,7 +914,7 @@ fn causal_multiproof_vectors_match_the_fixture() {
     // implementations consume it. Runs after any regeneration above, in the
     // same test, so it never reads a stale or partially written fixture.
     let parsed = JsonValue::parse(&committed).unwrap();
-    let JsonValue::Object(object) = parsed else {
+    let JsonValue::Object(object) = &parsed else {
         panic!("fixture is not an object");
     };
     assert_eq!(

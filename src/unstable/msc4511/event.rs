@@ -133,15 +133,40 @@ fn decode_hash(text: &str) -> Option<Hash> {
     (written == hash.len() && b64url(&hash) == text).then_some(hash)
 }
 
+/// The default number of nested objects and arrays [`parse`] accepts,
+/// counting the event object itself.
+pub const DEFAULT_MAX_NESTING: usize = 128;
+
 /// Decodes one event strictly, refusing duplicate keys and anything else that
 /// would let two servers read different events from the same bytes.
+///
+/// It accepts the default 128 levels of JSON nesting. The error is
+/// [`EventError::Invalid`] or [`EventError::TooDeep`]; use
+/// [`parse_with_max_nesting`] to raise the local limit. A server implementing
+/// MSC4511C MUST choose a limit that covers every event fitting the 65,536-byte
+/// event size limit; the default alone is not enough.
 ///
 /// # Errors
 ///
 /// Returns [`EventError::Invalid`] if `raw` is not one JSON object, and
-/// [`EventError::TooDeep`] if it is nested beyond the decoder's limit.
+/// [`EventError::TooDeep`] if it is nested beyond the default limit.
 pub fn parse(raw: &[u8]) -> Result<Value, EventError> {
-    match Value::parse_bytes_strict(raw) {
+    parse_with_max_nesting(raw, DEFAULT_MAX_NESTING)
+}
+
+/// Like [`parse`], with a caller-selected maximum number of nested objects and
+/// arrays, counting the event object itself. Reaching the limit returns
+/// [`EventError::TooDeep`] and defers the event; it never makes the event
+/// invalid. MSC4511C sets no maximum nesting depth, so a server implementing it
+/// MUST raise this as needed to cover every event that fits the 65,536-byte
+/// event size limit.
+///
+/// # Errors
+///
+/// Returns [`EventError::Invalid`] if `raw` is not one JSON object, and
+/// [`EventError::TooDeep`] if it is nested beyond `max_nesting`.
+pub fn parse_with_max_nesting(raw: &[u8], max_nesting: usize) -> Result<Value, EventError> {
+    match Value::parse_bytes_strict_with_max_depth(raw, max_nesting) {
         Ok(event @ Value::Object(_)) => Ok(event),
         Ok(_) => Err(EventError::Invalid("not a JSON object")),
         Err(crate::json::Error::DepthLimitExceeded) => Err(EventError::TooDeep),
@@ -364,7 +389,8 @@ pub fn redact(event: &Value) -> Result<Value, EventError> {
         }
     }
     if event.get("redacted_hashes").is_none() {
-        let content = event.get("content").unwrap_or(&Value::Null);
+        let null = Value::Null;
+        let content = event.get("content").unwrap_or(&null);
         let event_type = string(event, "type", "type is not a string")?;
         let kept = crate::split_redaction_content(content, event_type, REDACTION_VERSION).0;
         out.insert("content".into(), kept);

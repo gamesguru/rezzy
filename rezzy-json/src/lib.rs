@@ -78,7 +78,7 @@ pub fn is_canonical_integer_str(value: &str) -> bool {
         .is_ok_and(|number| number <= MAX_SAFE_INTEGER)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Default)]
 /// An owned JSON value.
 ///
 /// [`Default`] is `Null`, so `unwrap_or_default()` on a failed parse silently
@@ -98,6 +98,210 @@ pub enum Value {
     /// A JSON object.
     Object(Object),
 }
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Task<'a> {
+            Value(&'a Value),
+            Key(&'a str),
+            Text(&'static str),
+        }
+        let mut stack = alloc::vec![Task::Value(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Text(text) => f.write_str(text)?,
+                Task::Key(key) => write!(f, "{key:?}")?,
+                Task::Value(Self::Null) => f.write_str("Null")?,
+                Task::Value(Self::Bool(flag)) => write!(f, "Bool({flag})")?,
+                Task::Value(Self::Number(number)) => write!(f, "Number({number:?})")?,
+                Task::Value(Self::String(text)) => write!(f, "String({text:?})")?,
+                Task::Value(Self::Array(items)) => {
+                    if items.is_empty() {
+                        f.write_str("Array([])")?;
+                    } else {
+                        f.write_str("Array([")?;
+                        stack.push(Task::Text("])"));
+                        for (index, item) in items.iter().enumerate().rev() {
+                            if index != items.len().saturating_sub(1) {
+                                stack.push(Task::Text(", "));
+                            }
+                            stack.push(Task::Value(item));
+                        }
+                    }
+                }
+                Task::Value(Self::Object(object)) => {
+                    if object.is_empty() {
+                        f.write_str("Object({})")?;
+                    } else {
+                        f.write_str("Object({")?;
+                        stack.push(Task::Text("})"));
+                        for (index, (key, item)) in object.iter().enumerate().rev() {
+                            if index != object.len().saturating_sub(1) {
+                                stack.push(Task::Text(", "));
+                            }
+                            stack.push(Task::Value(item));
+                            stack.push(Task::Text(": "));
+                            stack.push(Task::Key(key));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Value {
+    /// Deeply nested values are torn down with an explicit stack so that
+    /// dropping an event at the JSON nesting limit cannot overflow the stack.
+    fn drain_children(&mut self, stack: &mut Vec<Self>) {
+        match self {
+            Self::Array(items) => stack.append(items),
+            Self::Object(object) => {
+                for (_, item) in core::mem::take(object) {
+                    stack.push(item);
+                }
+            }
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) => {}
+        }
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut value) = stack.pop() {
+            value.drain_children(&mut stack);
+        }
+    }
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Array {
+                items: &'a [Value],
+                next: usize,
+                out: Vec<Value>,
+            },
+            Object {
+                iter: alloc::collections::btree_map::Iter<'a, String, Value>,
+                key: &'a str,
+                out: Object,
+            },
+        }
+
+        // `next` is only incremented after `items.get(*next)` succeeds.
+        #[allow(clippy::arithmetic_side_effects)]
+        fn next_child<'a>(frames: &mut [Frame<'a>]) -> Option<(&'a str, &'a Value)> {
+            let frame = frames.last_mut()?;
+            match frame {
+                Frame::Array { items, next, .. } => {
+                    let item = items.get(*next)?;
+                    *next += 1;
+                    Some(("", item))
+                }
+                Frame::Object { iter, key, .. } => {
+                    let (name, item) = iter.next()?;
+                    *key = name.as_str();
+                    Some((*key, item))
+                }
+            }
+        }
+
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut source = Some(self);
+        loop {
+            let mut value = match source.take() {
+                Some(Self::Array(items)) if !items.is_empty() => {
+                    frames.push(Frame::Array {
+                        items,
+                        next: 0,
+                        out: Vec::with_capacity(items.len()),
+                    });
+                    let (_, item) = next_child(&mut frames).expect("array has an item");
+                    source = Some(item);
+                    continue;
+                }
+                Some(Self::Object(object)) if !object.is_empty() => {
+                    frames.push(Frame::Object {
+                        iter: object.iter(),
+                        key: "",
+                        out: Object::new(),
+                    });
+                    let (_, item) = next_child(&mut frames).expect("object has an item");
+                    source = Some(item);
+                    continue;
+                }
+                Some(Self::Array(_)) => Self::Array(Vec::new()),
+                Some(Self::Object(_)) => Self::Object(Object::new()),
+                Some(Self::Null) => Self::Null,
+                Some(Self::Bool(flag)) => Self::Bool(*flag),
+                Some(Self::Number(number)) => Self::Number(number.clone()),
+                Some(Self::String(text)) => Self::String(text.clone()),
+                None => unreachable!("clone loop always has a source or a completed value"),
+            };
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    return value;
+                };
+                match frame {
+                    Frame::Array { out, .. } => out.push(value),
+                    Frame::Object { out, key, .. } => {
+                        out.insert(String::from(*key), value);
+                    }
+                }
+                if let Some((_, item)) = next_child(&mut frames) {
+                    source = Some(item);
+                    break;
+                }
+                let frame = frames.pop().expect("frame exists");
+                value = match frame {
+                    Frame::Array { out, .. } => Self::Array(out),
+                    Frame::Object { out, .. } => Self::Object(out),
+                };
+            }
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = alloc::vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            match (left, right) {
+                (Self::Null, Self::Null) => {}
+                (Self::Bool(a), Self::Bool(b)) if a == b => {}
+                (Self::Number(a), Self::Number(b)) if a == b => {}
+                (Self::String(a), Self::String(b)) if a == b => {}
+                (Self::Array(a), Self::Array(b)) => {
+                    if a.len() != b.len() {
+                        return false;
+                    }
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (Self::Object(a), Self::Object(b)) => {
+                    if a.len() != b.len() {
+                        return false;
+                    }
+                    for (key, x) in a {
+                        let Some(y) = b.get(key) else {
+                            return false;
+                        };
+                        stack.push((x, y));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Value {}
 
 impl PartialEq<&str> for Value {
     fn eq(&self, other: &&str) -> bool {
@@ -444,6 +648,178 @@ impl Value {
     pub fn parse_bytes_strict(input: &[u8]) -> Result<Self, Error> {
         Self::parse_scalar_with(input, true).map_err(|e| e.kind)
     }
+
+    /// Like [`Self::parse_bytes_strict`], with a caller-selected maximum number
+    /// of nested objects and arrays. The parse is iterative, so the limit is
+    /// not bounded by the call stack.
+    ///
+    /// # Errors
+    /// Returns [`Error::DepthLimitExceeded`] when `max_depth` containers are
+    /// nested, or the same errors as [`Self::parse_bytes_strict`].
+    pub fn parse_bytes_strict_with_max_depth(
+        input: &[u8],
+        max_depth: usize,
+    ) -> Result<Self, Error> {
+        parse_strict_iterative(input, max_depth)
+    }
+}
+
+enum ParseFrame {
+    Array(Vec<Value>),
+    Object { map: Object, key: String },
+}
+
+// Cursor arithmetic is bounded by `input.len()` via the `.get()` checks.
+#[allow(clippy::arithmetic_side_effects)]
+fn parse_key(parser: &mut Parser<'_>) -> Result<String, Error> {
+    parser.ws();
+    if parser.input.get(parser.pos) != Some(&b'"') {
+        return Err(Error::InvalidToken);
+    }
+    let key = parser.string()?;
+    parser.ws();
+    if parser.input.get(parser.pos) != Some(&b':') {
+        return Err(Error::InvalidToken);
+    }
+    parser.pos += 1;
+    Ok(key)
+}
+
+// Cursor arithmetic is bounded by `input.len()` via the `.get()` checks.
+#[allow(clippy::arithmetic_side_effects)]
+fn parse_prefix(
+    parser: &mut Parser<'_>,
+    stack: &mut Vec<ParseFrame>,
+    max_depth: usize,
+) -> Result<Option<Value>, Error> {
+    parser.ws();
+    match parser
+        .input
+        .get(parser.pos)
+        .copied()
+        .ok_or(Error::UnexpectedEnd)?
+    {
+        b'[' => {
+            if stack.len() >= max_depth {
+                return Err(Error::DepthLimitExceeded);
+            }
+            parser.pos += 1;
+            parser.ws();
+            if parser.input.get(parser.pos) == Some(&b']') {
+                parser.pos += 1;
+                Ok(Some(Value::Array(Vec::new())))
+            } else {
+                stack.push(ParseFrame::Array(Vec::new()));
+                Ok(None)
+            }
+        }
+        b'{' => {
+            if stack.len() >= max_depth {
+                return Err(Error::DepthLimitExceeded);
+            }
+            parser.pos += 1;
+            parser.ws();
+            if parser.input.get(parser.pos) == Some(&b'}') {
+                parser.pos += 1;
+                Ok(Some(Value::Object(Object::new())))
+            } else {
+                let key = parse_key(parser)?;
+                stack.push(ParseFrame::Object {
+                    map: Object::new(),
+                    key,
+                });
+                Ok(None)
+            }
+        }
+        b'"' => Ok(Some(Value::String(parser.string()?))),
+        b'n' => {
+            parser.word(b"null")?;
+            Ok(Some(Value::Null))
+        }
+        b't' => {
+            parser.word(b"true")?;
+            Ok(Some(Value::Bool(true)))
+        }
+        b'f' => {
+            parser.word(b"false")?;
+            Ok(Some(Value::Bool(false)))
+        }
+        b'-' | b'0'..=b'9' => Ok(Some(parser.number()?)),
+        _ => Err(Error::InvalidToken),
+    }
+}
+
+// Cursor and stack arithmetic is bounded by `input.len()` and `stack.push`.
+#[allow(clippy::arithmetic_side_effects)]
+fn parse_strict_iterative(input: &[u8], max_depth: usize) -> Result<Value, Error> {
+    let mut parser = Parser {
+        input,
+        pos: 0,
+        depth: 0,
+        strict: true,
+    };
+    let mut stack = Vec::new();
+    loop {
+        let Some(mut value) = parse_prefix(&mut parser, &mut stack, max_depth)? else {
+            continue;
+        };
+        loop {
+            let len = stack.len();
+            if len == 0 {
+                parser.ws();
+                if parser.pos != parser.input.len() {
+                    return Err(Error::TrailingCharacters);
+                }
+                return Ok(value);
+            }
+            match &mut stack[len - 1] {
+                ParseFrame::Array(items) => {
+                    items.push(value);
+                    parser.ws();
+                    match parser.input.get(parser.pos).copied() {
+                        Some(b',') => {
+                            parser.pos += 1;
+                        }
+                        Some(b']') => {
+                            parser.pos += 1;
+                            let Some(ParseFrame::Array(items)) = stack.pop() else {
+                                unreachable!("top frame is an array");
+                            };
+                            value = Value::Array(items);
+                            continue;
+                        }
+                        _ => return Err(Error::InvalidToken),
+                    }
+                }
+                ParseFrame::Object { map, key } => {
+                    let completed_key = core::mem::take(key);
+                    if map.insert(completed_key, value).is_some() {
+                        return Err(Error::DuplicateKey);
+                    }
+                    parser.ws();
+                    match parser.input.get(parser.pos).copied() {
+                        Some(b',') => {
+                            parser.pos += 1;
+                            let next_key = parse_key(&mut parser)?;
+                            if let Some(ParseFrame::Object { key, .. }) = stack.last_mut() {
+                                *key = next_key;
+                            }
+                        }
+                        Some(b'}') => {
+                            parser.pos += 1;
+                            let Some(ParseFrame::Object { map, .. }) = stack.pop() else {
+                                unreachable!("top frame is an object");
+                            };
+                            value = Value::Object(map);
+                            continue;
+                        }
+                        _ => return Err(Error::InvalidToken),
+                    }
+                }
+            }
+            break;
+        }
+    }
 }
 
 impl Index<&str> for Value {
@@ -743,38 +1119,106 @@ fn write_string_into(out: &mut String, value: &str) {
     out.push('"');
 }
 
+enum WriteFrame<'a> {
+    Array {
+        iter: core::slice::Iter<'a, Value>,
+        first: bool,
+    },
+    Object {
+        iter: alloc::collections::btree_map::Iter<'a, String, Value>,
+        first: bool,
+    },
+}
+
+/// Writes one value iteratively, optionally omitting object keys selected by
+/// `exclude`. An explicit stack keeps deeply nested values from overflowing the
+/// call stack.
+fn write_value_iter<F>(out: &mut String, value: &Value, mut exclude: F)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut frames: Vec<WriteFrame<'_>> = Vec::new();
+    let mut next = Some(value);
+    loop {
+        if let Some(value) = next.take() {
+            match value {
+                Value::Null => out.push_str("null"),
+                Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+                Value::Number(number) => out.push_str(number.as_str()),
+                Value::String(text) => write_string_into(out, text),
+                Value::Array(items) => {
+                    out.push('[');
+                    if items.is_empty() {
+                        out.push(']');
+                    } else {
+                        frames.push(WriteFrame::Array {
+                            iter: items.iter(),
+                            first: true,
+                        });
+                    }
+                }
+                Value::Object(object) => {
+                    out.push('{');
+                    if object.is_empty() {
+                        out.push('}');
+                    } else {
+                        frames.push(WriteFrame::Object {
+                            iter: object.iter(),
+                            first: true,
+                        });
+                    }
+                }
+            }
+        }
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return;
+            };
+            match frame {
+                WriteFrame::Array { iter, first } => {
+                    if let Some(item) = iter.next() {
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        next = Some(item);
+                        break;
+                    }
+                    out.push(']');
+                    frames.pop();
+                }
+                WriteFrame::Object { iter, first } => {
+                    let mut item = None;
+                    for (key, value) in iter.by_ref() {
+                        if exclude(key) {
+                            continue;
+                        }
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        write_string_into(out, key);
+                        out.push(':');
+                        item = Some(value);
+                        break;
+                    }
+                    if let Some(value) = item {
+                        next = Some(value);
+                        break;
+                    }
+                    out.push('}');
+                    frames.pop();
+                }
+            }
+        }
+    }
+}
+
 /// Appends `value` to `out` as compact canonical JSON.
 ///
 /// Object keys come out sorted because [`Object`] is a [`BTreeMap`].
 fn write_value_into(out: &mut String, value: &Value) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(n.as_str()),
-        Value::String(s) => write_string_into(out, s),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i != 0 {
-                    out.push(',');
-                }
-                write_value_into(out, item);
-            }
-            out.push(']');
-        }
-        Value::Object(obj) => {
-            out.push('{');
-            for (i, (key, item)) in obj.iter().enumerate() {
-                if i != 0 {
-                    out.push(',');
-                }
-                write_string_into(out, key);
-                out.push(':');
-                write_value_into(out, item);
-            }
-            out.push('}');
-        }
-    }
+    write_value_iter(out, value, |_| false);
 }
 
 /// Appends `value` to `out` as a quoted, escaped JSON string.
@@ -809,53 +1253,12 @@ pub fn write_string_value(value: &Value) -> Result<String, fmt::Error> {
 /// Never returns an error; the [`fmt::Error`] return type is kept for
 /// compatibility with existing callers.
 #[allow(clippy::unnecessary_wraps)]
-pub fn write_string_value_filtered<F>(value: &Value, mut exclude: F) -> Result<String, fmt::Error>
+pub fn write_string_value_filtered<F>(value: &Value, exclude: F) -> Result<String, fmt::Error>
 where
     F: FnMut(&str) -> bool,
 {
-    fn write_value<F>(out: &mut String, value: &Value, exclude: &mut F)
-    where
-        F: FnMut(&str) -> bool,
-    {
-        match value {
-            Value::Object(object) => {
-                out.push('{');
-                let mut first = true;
-                for (key, item) in object {
-                    if exclude(key) {
-                        continue;
-                    }
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    write_string_into(out, key);
-                    out.push(':');
-                    write_value(out, item, exclude);
-                }
-                out.push('}');
-            }
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index != 0 {
-                        out.push(',');
-                    }
-                    write_value(out, item, exclude);
-                }
-                out.push(']');
-            }
-            // Leaves are written straight into `out`; routing them through
-            // `write_string_value` would allocate a `String` per scalar.
-            Value::Null => out.push_str("null"),
-            Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-            Value::Number(n) => out.push_str(n.as_str()),
-            Value::String(s) => write_string_into(out, s),
-        }
-    }
-
     let mut out = String::new();
-    write_value(&mut out, value, &mut exclude);
+    write_value_iter(&mut out, value, exclude);
     Ok(out)
 }
 
@@ -887,26 +1290,36 @@ fn check_canonical<F>(value: &Value, exclude: &mut F) -> Result<(), CanonicalErr
 where
     F: FnMut(&str) -> bool,
 {
-    match value {
-        Value::Number(n) if n.is_canonical_integer() => Ok(()),
-        Value::Number(n) => {
-            if n.as_str().bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-                Err(CanonicalError::NonIntegerNumber)
-            } else {
-                Err(CanonicalError::IntegerOutOfRange)
+    let mut stack = alloc::vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Number(number) if number.is_canonical_integer() => {}
+            Value::Number(number) => {
+                if number
+                    .as_str()
+                    .bytes()
+                    .any(|b| matches!(b, b'.' | b'e' | b'E'))
+                {
+                    return Err(CanonicalError::NonIntegerNumber);
+                }
+                return Err(CanonicalError::IntegerOutOfRange);
             }
-        }
-        Value::Array(items) => items.iter().try_for_each(|i| check_canonical(i, exclude)),
-        Value::Object(object) => {
-            for (key, item) in object {
-                if !exclude(key) {
-                    check_canonical(item, exclude)?;
+            Value::Array(items) => {
+                for item in items.iter().rev() {
+                    stack.push(item);
                 }
             }
-            Ok(())
+            Value::Object(object) => {
+                for (key, item) in object.iter().rev() {
+                    if !exclude(key) {
+                        stack.push(item);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
         }
-        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
     }
+    Ok(())
 }
 
 /// Writes `value` as **strict** Matrix canonical JSON: compact, keys sorted,
@@ -1205,49 +1618,67 @@ where
 ///
 /// # Errors
 /// Returns [`fmt::Error`] if writing to the output string fails.
-// `depth` is a nesting counter bounded by the input's nesting depth; the
-// increment cannot realistically overflow `usize`.
+// An explicit stack keeps deeply nested values from overflowing the call stack.
+// The depth counter is bounded by the value's nesting depth.
 #[allow(clippy::arithmetic_side_effects)]
-fn write_value_pretty(out: &mut String, value: &Value, depth: usize) {
-    match value {
-        Value::Array(items) if !items.is_empty() => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i == 0 {
-                    out.push('\n');
-                } else {
-                    out.push_str(",\n");
+fn write_value_pretty(out: &mut String, value: &Value, initial_depth: usize) {
+    enum Task<'a> {
+        Value(&'a Value, usize),
+        Key(&'a str),
+        Text(&'static str),
+        Indent(usize),
+    }
+    let mut stack = alloc::vec![Task::Value(value, initial_depth)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Text(text) => out.push_str(text),
+            Task::Key(key) => write_string_into(out, key),
+            Task::Indent(depth) => indent(out, depth),
+            Task::Value(value, depth) => match value {
+                Value::Array(items) => {
+                    if items.is_empty() {
+                        out.push_str("[]");
+                    } else {
+                        out.push('[');
+                        stack.push(Task::Text("]"));
+                        stack.push(Task::Indent(depth));
+                        stack.push(Task::Text("\n"));
+                        for (index, item) in items.iter().enumerate().rev() {
+                            if index != items.len() - 1 {
+                                stack.push(Task::Text(","));
+                            }
+                            stack.push(Task::Value(item, depth + 1));
+                            stack.push(Task::Indent(depth + 1));
+                            stack.push(Task::Text("\n"));
+                        }
+                    }
                 }
-                indent(out, depth + 1);
-                write_value_pretty(out, item, depth + 1);
-            }
-            out.push('\n');
-            indent(out, depth);
-            out.push(']');
-        }
-        Value::Object(obj) if !obj.is_empty() => {
-            out.push('{');
-            for (i, (key, item)) in obj.iter().enumerate() {
-                if i != 0 {
-                    out.push(',');
+                Value::Object(object) => {
+                    if object.is_empty() {
+                        out.push_str("{}");
+                    } else {
+                        out.push('{');
+                        stack.push(Task::Text("}"));
+                        stack.push(Task::Indent(depth));
+                        stack.push(Task::Text("\n"));
+                        for (index, (key, item)) in object.iter().enumerate().rev() {
+                            if index != object.len() - 1 {
+                                stack.push(Task::Text(","));
+                            }
+                            stack.push(Task::Value(item, depth + 1));
+                            stack.push(Task::Text(": "));
+                            stack.push(Task::Key(key));
+                            stack.push(Task::Indent(depth + 1));
+                            stack.push(Task::Text("\n"));
+                        }
+                    }
                 }
-                out.push('\n');
-                indent(out, depth + 1);
-                write_string_into(out, key);
-                out.push_str(": ");
-                write_value_pretty(out, item, depth + 1);
-            }
-            out.push('\n');
-            indent(out, depth);
-            out.push('}');
+                Value::Null => out.push_str("null"),
+                Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+                Value::Number(number) => out.push_str(number.as_str()),
+                Value::String(text) => write_string_into(out, text),
+            },
         }
-        Value::Null => out.push_str("null"),
-        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(n.as_str()),
-        Value::String(s) => write_string_into(out, s),
-        // Empty containers are the fallthrough for the guarded arms above.
-        Value::Array(_) => out.push_str("[]"),
-        Value::Object(_) => out.push_str("{}"),
     }
 }
 
@@ -2604,6 +3035,8 @@ fn valid_number(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     #[test]
     fn strict_raw_writer_rejects_duplicate_keys_but_permissive_keeps_last() {
         let input = br#"{"a":1,"a":2}"#;
@@ -2732,7 +3165,8 @@ mod tests {
             ("-0", "-0.0"),
             ("0.5", "0.5"),
         ] {
-            let Value::Number(n) = Value::parse(lit).unwrap() else {
+            let parsed = Value::parse(lit).unwrap();
+            let Value::Number(n) = &parsed else {
                 panic!("{lit} not a number")
             };
             assert_eq!(n.as_str(), want, "{lit}");
@@ -2838,6 +3272,7 @@ mod tests {
     use alloc::{
         format,
         string::{String, ToString},
+        vec,
     };
 
     #[test]
@@ -2880,6 +3315,51 @@ mod tests {
             write_string_pretty(&value).unwrap(),
             "{\n  \"a\": [\n    1,\n    {\n      \"b\": \"x\\n\"\n    }\n  ],\n  \"z\": true\n}"
         );
+    }
+
+    #[test]
+    fn debug_and_pretty_print_deep_values_without_recursion() {
+        let value = Value::parse(r#"{"a":[1,true,null,"x"]}"#).unwrap();
+        assert_eq!(
+            format!("{value:?}"),
+            r#"Object({"a": Array([Number(Number("1")), Bool(true), Null, String("x")])})"#
+        );
+
+        let debug = std::thread::Builder::new()
+            .stack_size(131_072)
+            .spawn(|| {
+                const DEPTH: usize = 18_000;
+                let mut value = Value::Null;
+                for _ in 0..DEPTH {
+                    value = Value::Array(vec![value]);
+                }
+                let text = format!("{value:?}");
+                assert!(text.starts_with("Array([Array(["));
+                assert!(text.ends_with(&format!("Null{}", "])".repeat(DEPTH))));
+                assert_eq!(text.matches("Array([").count(), DEPTH);
+            })
+            .expect("spawn debug thread");
+        debug.join().expect("debug thread");
+
+        let pretty = std::thread::Builder::new()
+            .stack_size(131_072)
+            .spawn(|| {
+                const DEPTH: usize = 2_000;
+                let mut value = Value::Null;
+                for _ in 0..DEPTH {
+                    value = Value::Array(vec![value]);
+                }
+                let text = write_string_pretty(&value).expect("pretty output");
+                assert!(text.starts_with("[\n  [\n    ["));
+                let parsed = Value::parse_bytes_strict_with_max_depth(
+                    text.as_bytes(),
+                    DEPTH.saturating_add(1),
+                )
+                .expect("parse pretty output");
+                assert_eq!(parsed, value);
+            })
+            .expect("spawn pretty thread");
+        pretty.join().expect("pretty thread");
     }
 
     #[test]

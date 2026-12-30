@@ -351,7 +351,7 @@ pub fn run_hamt_live_walk(ctx: &FormattingContext<'_>) -> HamtLiveWalkOutput {
                             }
                         }
                     }
-                    base_state = resolved_state.clone();
+                    base_state = resolved_state;
                     fork_cache.insert(
                         unique_parent_hashes,
                         (base_root.clone(), base_state.clone()),
@@ -391,7 +391,7 @@ pub fn run_hamt_live_walk(ctx: &FormattingContext<'_>) -> HamtLiveWalkOutput {
             }
         } else {
             new_root = base_root.clone();
-            new_state = base_state.clone();
+            new_state = base_state;
         }
 
         let new_root_hash_str = format_structural_hash(&new_root.structural_hash);

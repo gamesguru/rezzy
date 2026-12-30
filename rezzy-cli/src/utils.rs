@@ -491,11 +491,11 @@ pub fn load_file(input_path: &PathBuf) -> Result<Vec<rezzy::JsonValue>, AppError
                 "No input data provided before empty line or EOF."
             );
         }
-        let val = rezzy::JsonValue::parse_bytes(&input_data)?;
-        match val {
-            rezzy::JsonValue::Array(arr) => Ok(arr),
-            other => Ok(vec![other]),
+        let mut val = rezzy::JsonValue::parse_bytes(&input_data)?;
+        if let rezzy::JsonValue::Array(arr) = &mut val {
+            return Ok(std::mem::take(arr));
         }
+        Ok(vec![val])
     }
 }
 
@@ -591,31 +591,39 @@ pub fn load_or_fetch_input_value(args: &Args) -> Result<rezzy::JsonValue, AppErr
 /// Returns an error when the input structure is unsupported, the `events`
 /// field is not an array, or a head is not a string.
 pub fn parse_and_extract_heads(
-    input_val: rezzy::JsonValue,
+    mut input_val: rezzy::JsonValue,
     debug: bool,
 ) -> Result<(Vec<rezzy::JsonValue>, Vec<String>), AppError> {
-    match input_val {
-        rezzy::JsonValue::Object(mut obj) => match obj.remove("events") {
-            Some(rezzy::JsonValue::Array(evs)) => {
-                let mut hds = Vec::new();
-                if let Some(hds_arr) = obj.get("heads").and_then(|h| h.as_array()) {
-                    for v in hds_arr {
-                        hds.push(
-                            v.as_str()
-                                .ok_or_else(|| {
-                                    err!(ErrorCode::InvalidHeadType, "each 'head' must be a string")
-                                })?
-                                .to_string(),
-                        );
+    match &mut input_val {
+        rezzy::JsonValue::Object(obj) => match obj.remove("events") {
+            Some(mut events) => {
+                if let rezzy::JsonValue::Array(evs) = &mut events {
+                    let evs = std::mem::take(evs);
+                    let mut hds = Vec::new();
+                    if let Some(hds_arr) = obj.get("heads").and_then(|h| h.as_array()) {
+                        for v in hds_arr {
+                            hds.push(
+                                v.as_str()
+                                    .ok_or_else(|| {
+                                        err!(
+                                            ErrorCode::InvalidHeadType,
+                                            "each 'head' must be a string"
+                                        )
+                                    })?
+                                    .to_string(),
+                            );
+                        }
                     }
+                    Ok((evs, hds))
+                } else {
+                    bail_code!(
+                        ErrorCode::EventsNotArray,
+                        "'events' field must be a JSON array"
+                    )
                 }
-                Ok((evs, hds))
             }
-            Some(_) => bail_code!(
-                ErrorCode::EventsNotArray,
-                "'events' field must be a JSON array"
-            ),
             None if obj.contains_key(FIELD_EVENT_ID) || obj.contains_key(FIELD_TYPE) => {
+                let obj = std::mem::take(obj);
                 Ok((vec![rezzy::JsonValue::Object(obj)], Vec::new()))
             }
             None => bail_code!(
@@ -624,6 +632,7 @@ pub fn parse_and_extract_heads(
             ),
         },
         rezzy::JsonValue::Array(evs) => {
+            let evs = std::mem::take(evs);
             if debug {
                 eprintln!("[DEBUG] took ownership of {} top-level events", evs.len());
             }

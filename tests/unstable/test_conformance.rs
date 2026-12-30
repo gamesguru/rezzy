@@ -25,7 +25,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub(crate) fn unhex64(text: &str) -> merkle::Hash {
     assert_eq!(text.len(), 64, "hash hex length");
     let mut out = [0_u8; 32];
-    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         let pair = std::str::from_utf8(pair).expect("hex chunk");
         *byte = u8::from_str_radix(pair, 16).expect("hex byte");
     }
@@ -369,7 +369,9 @@ fn causal_trie_v1_vectors() {
 pub(crate) fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2), "odd hex length");
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let pair = std::str::from_utf8(pair).expect("hex chunk");
             u8::from_str_radix(pair, 16).expect("hex byte")

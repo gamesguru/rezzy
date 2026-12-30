@@ -6,6 +6,8 @@ use rezzy::unstable::msc4511::merkle::{self, causal::CausalSet, Hash, ProofStep,
 use rezzy::JsonValue as Value;
 use std::fmt::Write as _;
 
+const EVENT_SIZE_LIMIT: usize = 65_536;
+
 fn fixture() -> Value {
     let path = format!(
         "{}/tests/vectors/msc4511-c-events-v1.json",
@@ -169,6 +171,25 @@ fn reports_deep_nesting_separately() {
         event::parse(nested(128).as_bytes()),
         Err(EventError::TooDeep)
     );
+
+    // Raising the local limit covers nesting that still fits in the 65,536-byte
+    // event size limit. Parsing, canonical JSON, hashing and dropping must all
+    // survive that depth without overflowing the stack.
+    let base = nested(0);
+    let lists = (EVENT_SIZE_LIMIT - base.len()) / 2;
+    let deep = nested(lists);
+    assert!(deep.len() <= EVENT_SIZE_LIMIT, "{} bytes", deep.len());
+    let event = event::parse_with_max_nesting(deep.as_bytes(), lists + 1).unwrap();
+    assert_eq!(event, event.clone());
+    assert!(event::commit(&event).is_ok());
+    let canonical_deep = canonical(&event);
+    assert_eq!(canonical_deep.len(), deep.len());
+    assert!(event::redact(&event).is_ok());
+    assert_eq!(
+        event::parse_with_max_nesting(deep.as_bytes(), lists),
+        Err(EventError::TooDeep)
+    );
+    assert_eq!(event::parse(deep.as_bytes()), Err(EventError::TooDeep));
 }
 
 #[test]
