@@ -660,7 +660,21 @@ impl Value {
         input: &[u8],
         max_depth: usize,
     ) -> Result<Self, Error> {
-        parse_strict_iterative(input, max_depth)
+        parse_iterative(input, max_depth, true)
+    }
+
+    /// Like [`Self::parse_bytes`], with a caller-selected maximum number of
+    /// nested objects and arrays. The parse is iterative, and a repeated key
+    /// keeps its last value.
+    ///
+    /// # Errors
+    /// Returns [`Error::DepthLimitExceeded`] when `max_depth` containers are
+    /// nested, or the same errors as [`Self::parse_bytes`].
+    pub fn parse_bytes_with_max_depth(
+        input: &[u8],
+        max_depth: usize,
+    ) -> Result<Self, Error> {
+        parse_iterative(input, max_depth, false)
     }
 }
 
@@ -751,12 +765,12 @@ fn parse_prefix(
 
 // Cursor and stack arithmetic is bounded by `input.len()` and `stack.push`.
 #[allow(clippy::arithmetic_side_effects)]
-fn parse_strict_iterative(input: &[u8], max_depth: usize) -> Result<Value, Error> {
+fn parse_iterative(input: &[u8], max_depth: usize, strict: bool) -> Result<Value, Error> {
     let mut parser = Parser {
         input,
         pos: 0,
         depth: 0,
-        strict: true,
+        strict,
     };
     let mut stack = Vec::new();
     loop {
@@ -793,7 +807,7 @@ fn parse_strict_iterative(input: &[u8], max_depth: usize) -> Result<Value, Error
                 }
                 ParseFrame::Object { map, key } => {
                     let completed_key = core::mem::take(key);
-                    if map.insert(completed_key, value).is_some() {
+                    if map.insert(completed_key, value).is_some() && strict {
                         return Err(Error::DuplicateKey);
                     }
                     parser.ws();
