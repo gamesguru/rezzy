@@ -4970,23 +4970,31 @@ pub mod causal {
         if !verify_multiproof(proof, parent_root, parent_count)? {
             return Err(MultiproofError::QueryMismatch);
         }
-        let keys: Vec<Hash> = proof
+        let keys: Vec<(Hash, u64)> = proof
             .queries
             .iter()
             .filter(|query| query.kind == CausalQueryKind::NonInclusion)
-            .map(|query| query.key)
+            .map(|query| (query.key, 0))
             .collect();
         if keys.is_empty() {
             return Err(MultiproofError::NoQueries);
         }
-        batch_insert_node(&proof.root, &keys)
+        batch_insert_node(&proof.root, &keys, CausalFormat::Legacy)
+    }
+
+    /// Insert the sorted, depth-annotated absences of a verified v1 witness.
+    pub(in crate::unstable::msc4511) fn extend_verified_v1(
+        proof: &CausalMultiproof,
+        entries: &[(Hash, u64)],
+    ) -> Result<(Hash, u64), MultiproofError> {
+        batch_insert_node(&proof.root, entries, CausalFormat::V1)
     }
 
     /// A member of a subtree being rebuilt: a new or existing leaf, or an
     /// existing subtree kept opaque. `prefix` is valid above `depth`.
     #[derive(Clone, Copy)]
     enum BatchItem {
-        Key(Hash),
+        Key((Hash, u64)),
         Opaque {
             prefix: [u8; 32],
             hash: Hash,
@@ -4997,7 +5005,7 @@ pub mod causal {
     impl BatchItem {
         fn bits(&self) -> &[u8; 32] {
             match self {
-                Self::Key(key) => key,
+                Self::Key((key, _)) => key,
                 Self::Opaque { prefix, .. } => prefix,
             }
         }
@@ -5005,7 +5013,8 @@ pub mod causal {
 
     fn batch_insert_node(
         node: &MultiproofNode,
-        keys: &[Hash],
+        keys: &[(Hash, u64)],
+        format: CausalFormat,
     ) -> Result<(Hash, u64), MultiproofError> {
         match node {
             MultiproofNode::Witness { hash, count } => {
@@ -5020,15 +5029,15 @@ pub mod causal {
                     return Ok((EMPTY_HASH, 0));
                 }
                 let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
-                build_batch_subtree(&mut items)
+                build_batch_subtree(&mut items, format)
             }
-            MultiproofNode::Leaf { key, .. } => {
-                if keys.contains(key) {
+            MultiproofNode::Leaf { key, depth } => {
+                if keys.iter().any(|(candidate, _)| candidate == key) {
                     return Err(MultiproofError::ClaimMismatch);
                 }
                 let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
-                items.push(BatchItem::Key(*key));
-                build_batch_subtree(&mut items)
+                items.push(BatchItem::Key((*key, *depth)));
+                build_batch_subtree(&mut items, format)
             }
             MultiproofNode::DivergedBranch {
                 depth,
@@ -5058,7 +5067,7 @@ pub mod causal {
                     hash,
                     count,
                 });
-                build_batch_subtree(&mut items)
+                build_batch_subtree(&mut items, format)
             }
             MultiproofNode::InternalBranch { depth, left, right } => {
                 let depth = usize::from(*depth);
@@ -5068,13 +5077,13 @@ pub mod causal {
                 let prefix = mask_prefix(&representative, depth);
                 // Queries routed here may diverge from this branch above its
                 // split bit; they are inserted around the rebuilt branch.
-                let (inside, outside): (Vec<Hash>, Vec<Hash>) = keys
+                let (inside, outside): (Vec<(Hash, u64)>, Vec<(Hash, u64)>) = keys
                     .iter()
-                    .partition(|key| mask_prefix(key, depth) == prefix);
-                let split = inside.partition_point(|key| key_bit(key, depth) == 0);
+                    .partition(|(key, _)| mask_prefix(key, depth) == prefix);
+                let split = inside.partition_point(|(key, _)| key_bit(key, depth) == 0);
                 let (left_keys, right_keys) = inside.split_at(split);
-                let (left_hash, left_count) = batch_insert_node(left, left_keys)?;
-                let (right_hash, right_count) = batch_insert_node(right, right_keys)?;
+                let (left_hash, left_count) = batch_insert_node(left, left_keys, format)?;
+                let (right_hash, right_count) = batch_insert_node(right, right_keys, format)?;
                 let count = left_count
                     .checked_add(right_count)
                     .ok_or(MultiproofError::CountOverflow)?;
@@ -5095,7 +5104,7 @@ pub mod causal {
                     hash,
                     count,
                 });
-                build_batch_subtree(&mut items)
+                build_batch_subtree(&mut items, format)
             }
         }
     }
@@ -5114,10 +5123,13 @@ pub mod causal {
 
     /// Builds the canonical subtree over distinct leaves plus at most one
     /// opaque subtree that every leaf diverges from above its split depth.
-    fn build_batch_subtree(items: &mut [BatchItem]) -> Result<(Hash, u64), MultiproofError> {
+    fn build_batch_subtree(
+        items: &mut [BatchItem],
+        format: CausalFormat,
+    ) -> Result<(Hash, u64), MultiproofError> {
         match items {
             [] => Ok((EMPTY_HASH, 0)),
-            [BatchItem::Key(key)] => Ok((hash_parts(&[CAUSAL_LEAF_DST, key]), 1)),
+            [BatchItem::Key((key, depth))] => Ok((leaf_hash(key, *depth, format), 1)),
             [BatchItem::Opaque { hash, count, .. }] => Ok((*hash, *count)),
             _ => {
                 let first = *items[0].bits();
@@ -5132,8 +5144,8 @@ pub mod causal {
                 items.sort_by_key(|item| key_bit(item.bits(), depth));
                 let split = items.partition_point(|item| key_bit(item.bits(), depth) == 0);
                 let (left, right) = items.split_at_mut(split);
-                let (left_hash, left_count) = build_batch_subtree(left)?;
-                let (right_hash, right_count) = build_batch_subtree(right)?;
+                let (left_hash, left_count) = build_batch_subtree(left, format)?;
+                let (right_hash, right_count) = build_batch_subtree(right, format)?;
                 let count = left_count
                     .checked_add(right_count)
                     .ok_or(MultiproofError::CountOverflow)?;

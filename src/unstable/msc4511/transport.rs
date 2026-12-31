@@ -41,6 +41,8 @@ pub enum TransportError {
     InvalidParam,
     /// A malformed or mismatched response to drop and ask elsewhere.
     BadResponse,
+    /// A template lacks its transition, a required opening or a witness path.
+    Unavailable,
     /// Verified data that proves an event or anchor false.
     InvalidEvent,
 }
@@ -50,6 +52,7 @@ impl fmt::Display for TransportError {
         f.write_str(match self {
             Self::InvalidParam => "msc4511 transport: M_INVALID_PARAM",
             Self::BadResponse => "msc4511 transport: bad response",
+            Self::Unavailable => "msc4511 transport: unavailable",
             Self::InvalidEvent => "msc4511 transport: invalid event",
         })
     }
@@ -585,6 +588,134 @@ pub fn verify_causal_witness(
         );
     }
     Ok(out)
+}
+
+// --- membership templates ---------------------------------------------------
+
+/// Check a membership template's causal fields against a room and transition.
+/// Leave and knock responses can omit the transition entirely.
+///
+/// # Errors
+///
+/// Returns `Unavailable` for missing proof data, `BadResponse` for malformed
+/// or inconsistent templates and propagates errors from opening verification.
+pub fn verify_template(
+    room_id: &str,
+    template: &Value,
+    transition: Option<&Value>,
+) -> Result<CausalSetCommitment, TransportError> {
+    use TransportError::{BadResponse, Unavailable};
+
+    let event = object(template)?;
+    if !room_id.starts_with('!') || string_field(event, "room_id", BadResponse)? != room_id {
+        return Err(BadResponse);
+    }
+    let (_, prev) = event_ids(event.get("prev_events").ok_or(BadResponse)?, MAX_EVENT_IDS)
+        .map_err(|_| BadResponse)?;
+    let depth = uint_field(event, "depth", BadResponse)?;
+    if !(1..=MAX_EVENT_DEPTH).contains(&depth) {
+        return Err(BadResponse);
+    }
+    let claimed = merkle::parse_causal_set_commitment(event.get("causal_set").ok_or(BadResponse)?)
+        .map_err(|_| BadResponse)?;
+    let transition = object(transition.ok_or(Unavailable)?)?;
+    let openings = transition
+        .get("openings")
+        .and_then(Value::as_array)
+        .ok_or(BadResponse)?;
+    let mut known = BTreeMap::new();
+    for raw in openings {
+        let opening = verify_opening(raw, room_id, true)?;
+        let id = opening.event_id.strip_prefix('$').ok_or(BadResponse)?;
+        if Some(id) == room_id.strip_prefix('!') || !(1..=MAX_EVENT_DEPTH).contains(&opening.depth)
+        {
+            return Err(BadResponse);
+        }
+        known.insert(decode_hash(id).ok_or(BadResponse)?, opening);
+    }
+    let (_, anchor) =
+        event_id_value(transition.get("anchor").ok_or(BadResponse)?).ok_or(BadResponse)?;
+    let one = known
+        .get(&anchor)
+        .filter(|_| prev.contains(&anchor))
+        .ok_or(BadResponse)?;
+    let bytes =
+        decode_raw_b64(string_field(transition, "witness", BadResponse)?).ok_or(BadResponse)?;
+    let proof = CausalMultiproof::decode_v1(&bytes).map_err(|_| BadResponse)?;
+    if proof.queries.len() > MAX_EVENT_IDS
+        || !causal::verify_multiproof_v1(&proof, one.causal_set.root, one.causal_set.count)
+            .map_err(|_| BadResponse)?
+    {
+        return Err(BadResponse);
+    }
+    let mut leaves = BTreeMap::new();
+    collect_leaves(&proof.root, &mut leaves);
+    let added = walk_template(&prev, anchor, &known, &proof, &leaves)?;
+    let mut highest = 0;
+    for key in prev {
+        let predecessor_depth = if let Some(opening) = known.get(&key) {
+            let count = opening.causal_set.count;
+            if count > one.causal_set.count || (count == one.causal_set.count && key < anchor) {
+                return Err(BadResponse);
+            }
+            opening.depth
+        } else {
+            *leaves.get(&key).ok_or(Unavailable)?
+        };
+        highest = highest.max(predecessor_depth);
+    }
+    if depth != highest.saturating_add(1) {
+        return Err(BadResponse);
+    }
+    let (root, count) = causal::extend_verified_v1(&proof, &added).map_err(|_| BadResponse)?;
+    if claimed.root != root || claimed.count != count {
+        return Err(BadResponse);
+    }
+    Ok(claimed)
+}
+
+fn walk_template(
+    prev: &[Hash],
+    anchor: Hash,
+    known: &BTreeMap<Hash, KnownOpening>,
+    proof: &CausalMultiproof,
+    leaves: &BTreeMap<Hash, u64>,
+) -> Result<Vec<(Hash, u64)>, TransportError> {
+    use TransportError::{BadResponse, Unavailable};
+
+    let mut remaining: BTreeSet<_> = proof.queries.iter().map(|query| query.key).collect();
+    let mut todo = prev.to_vec();
+    let mut seen = BTreeSet::new();
+    let mut added = BTreeMap::new();
+    while let Some(key) = todo.pop() {
+        if !seen.insert(key) {
+            continue;
+        }
+        if !remaining.remove(&key) {
+            return Err(Unavailable);
+        }
+        if leaves.contains_key(&key) {
+            if key == anchor {
+                return Err(BadResponse);
+            }
+            continue;
+        }
+        let opening = known.get(&key).ok_or(Unavailable)?;
+        added.insert(key, opening.depth);
+        if key != anchor {
+            for id in &opening.prev_events {
+                let parent = id
+                    .strip_prefix('$')
+                    .and_then(decode_hash)
+                    .ok_or(BadResponse)?;
+                todo.push(parent);
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(BadResponse);
+    }
+    Ok(added.into_iter().collect())
 }
 
 // --- causal_keys subtree answers --------------------------------------------
