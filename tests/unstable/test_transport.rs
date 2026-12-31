@@ -7,9 +7,10 @@ use crate::test_conformance::{hex, text, unhex, unhex64};
 use rezzy::unstable::msc4511::merkle::{parse_causal_set_commitment, CausalSetCommitment};
 use rezzy::unstable::msc4511::transport::{
     parse_causal_keys_request, parse_causal_openings_request, parse_causal_subtree_result,
-    parse_causal_witness_request, parse_causal_witness_result, verify_causal_subtree,
-    verify_causal_witness, verify_opening, verify_template, CausalKeysHandle, SubtreeAnswerKind,
-    TransportError,
+    parse_causal_witness_request, parse_causal_witness_result, rebuild_from_providers,
+    recover_from_providers, verify_causal_subtree, verify_causal_witness, verify_opening,
+    verify_template, CausalKeysHandle, CausalKeysProvider, CausalOpeningsProvider, CausalRecovery,
+    SubtreeAnswerKind, TransportError,
 };
 use rezzy::JsonValue as Value;
 
@@ -364,4 +365,131 @@ fn transport_templates() {
         .err();
         assert_eq!(result, Some(TransportError::Unavailable), "{name}");
     }
+}
+
+struct TestKeysProvider {
+    bad: bool,
+    data: Vec<u8>,
+    calls: usize,
+    want_bits: usize,
+    want_prefix: [u8; 32],
+    want_reference: CausalSetCommitment,
+    want_max_list: u64,
+}
+
+impl CausalKeysProvider for TestKeysProvider {
+    fn fetch_subtree(
+        &mut self,
+        handle: &CausalKeysHandle,
+    ) -> Result<Option<(SubtreeAnswerKind, Vec<u8>)>, TransportError> {
+        self.calls += 1;
+        assert_eq!(handle.bits, self.want_bits);
+        assert_eq!(handle.prefix, self.want_prefix);
+        assert_eq!(handle.reference, self.want_reference);
+        assert_eq!(handle.max_list, self.want_max_list);
+        if self.bad {
+            Ok(Some((SubtreeAnswerKind::Keys, vec![1])))
+        } else {
+            Ok(Some((SubtreeAnswerKind::Keys, self.data.clone())))
+        }
+    }
+}
+
+#[test]
+fn transport_recover_from_providers() {
+    let data = fixture();
+    let subtrees = data.get("subtrees").unwrap();
+    let case = list(subtrees, "valid")
+        .iter()
+        .find(|case| text(case, "name") == "root_keys")
+        .expect("root_keys");
+    let handle = handle(case.get("handle").unwrap());
+    let raw = unhex(text(case, "data_hex"));
+    let anchor = handle.reference;
+    let mut bad = TestKeysProvider {
+        bad: true,
+        data: Vec::new(),
+        calls: 0,
+        want_bits: handle.bits,
+        want_prefix: handle.prefix,
+        want_reference: handle.reference,
+        want_max_list: handle.max_list,
+    };
+    let mut good = TestKeysProvider {
+        bad: false,
+        data: raw,
+        calls: 0,
+        want_bits: handle.bits,
+        want_prefix: handle.prefix,
+        want_reference: handle.reference,
+        want_max_list: handle.max_list,
+    };
+    let mut store = CausalRecovery::new();
+    let stored = recover_from_providers(
+        &mut store,
+        anchor,
+        handle.max_list,
+        &mut [&mut bad, &mut good],
+    )
+    .unwrap();
+    assert_eq!(stored, 1);
+    assert_eq!(bad.calls, 1);
+    assert_eq!(good.calls, 1);
+    assert!(store.whole(anchor));
+}
+
+struct TestOpeningsProvider {
+    member: Value,
+    unrelated: Value,
+    member_id: String,
+    calls: Vec<Vec<String>>,
+}
+
+impl CausalOpeningsProvider for TestOpeningsProvider {
+    fn fetch_openings(
+        &mut self,
+        event_ids: &[String],
+        _limit: u64,
+    ) -> Result<Option<Vec<Value>>, TransportError> {
+        let call = self.calls.len();
+        self.calls.push(event_ids.to_vec());
+        if call == 0 && event_ids == [self.member_id.as_str()] {
+            Ok(Some(vec![self.member.clone(), self.unrelated.clone()]))
+        } else {
+            Ok(Some(Vec::new()))
+        }
+    }
+}
+
+#[test]
+fn transport_rebuild_ignores_unrelated_openings() {
+    let data = fixture();
+    let openings = data.get("openings").unwrap();
+    let valid = list(openings, "valid");
+    let member = valid
+        .iter()
+        .find(|case| text(case, "name") == "member_room_proof")
+        .expect("member_room_proof");
+    let unrelated = valid
+        .iter()
+        .find(|case| text(case, "name") == "create_room_proof")
+        .expect("create_room_proof");
+    let room_id = text(member, "room_id");
+    let member_id = text(member.get("known").unwrap(), "event_id");
+    let member_opening = member.get("opening").unwrap().clone();
+    let unrelated_opening = unrelated.get("opening").unwrap().clone();
+    assert!(verify_opening(&unrelated_opening, room_id, true).is_err());
+
+    let mut provider = TestOpeningsProvider {
+        member: member_opening,
+        unrelated: unrelated_opening,
+        member_id: member_id.to_string(),
+        calls: Vec::new(),
+    };
+    let mut store = CausalRecovery::new();
+    let result = rebuild_from_providers(room_id, member_id, 1, &mut [&mut provider], &mut store);
+    assert_eq!(result, Err(TransportError::Unavailable));
+    assert_eq!(provider.calls.len(), 2);
+    assert_eq!(provider.calls[0], vec![member_id.to_string()]);
+    assert_eq!(provider.calls[1], vec!["$a:example.org".to_string()]);
 }

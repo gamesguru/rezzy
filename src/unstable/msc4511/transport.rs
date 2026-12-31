@@ -1406,6 +1406,7 @@ fn fetch_openings_page(
     limit: u64,
     providers: &mut [&mut dyn CausalOpeningsProvider],
 ) -> Result<Vec<KnownOpening>, TransportError> {
+    let named: BTreeSet<&str> = batch.iter().map(String::as_str).collect();
     for provider in providers.iter_mut() {
         let values = match provider.fetch_openings(batch, limit) {
             Ok(Some(values)) => values,
@@ -1415,11 +1416,33 @@ fn fetch_openings_page(
             Err(error) => return Err(error),
         };
         let mut verified = Vec::with_capacity(values.len());
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
         let mut bad = false;
         let mut invalid = None;
         for value in &values {
+            let map = match object(value) {
+                Ok(map) => map,
+                Err(_) => {
+                    bad = true;
+                    break;
+                }
+            };
+            let Some(event_id) = map
+                .get("event_id")
+                .and_then(event_id_value)
+                .map(|(event_id, _)| event_id)
+            else {
+                bad = true;
+                break;
+            };
+            if !named.contains(event_id.as_str()) && !referenced.contains(&event_id) {
+                continue;
+            }
             match verify_opening(value, room_id, true) {
-                Ok(opening) => verified.push(opening),
+                Ok(opening) => {
+                    referenced.extend(opening.prev_events.iter().cloned());
+                    verified.push(opening);
+                }
                 Err(TransportError::BadResponse) => {
                     bad = true;
                     break;
