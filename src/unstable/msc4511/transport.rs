@@ -1420,12 +1420,9 @@ fn fetch_openings_page(
         let mut bad = false;
         let mut invalid = None;
         for value in &values {
-            let map = match object(value) {
-                Ok(map) => map,
-                Err(_) => {
-                    bad = true;
-                    break;
-                }
+            let Ok(map) = object(value) else {
+                bad = true;
+                break;
             };
             let Some(event_id) = map
                 .get("event_id")

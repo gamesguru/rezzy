@@ -382,7 +382,7 @@ impl CausalKeysProvider for TestKeysProvider {
         &mut self,
         handle: &CausalKeysHandle,
     ) -> Result<Option<(SubtreeAnswerKind, Vec<u8>)>, TransportError> {
-        self.calls += 1;
+        self.calls = self.calls.saturating_add(1);
         assert_eq!(handle.bits, self.want_bits);
         assert_eq!(handle.prefix, self.want_prefix);
         assert_eq!(handle.reference, self.want_reference);
