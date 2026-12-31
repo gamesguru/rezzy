@@ -744,11 +744,21 @@ pub struct CausalKeyDepth {
     pub depth: u64,
 }
 
+/// One branch node from a verified `branches` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CausalBranch {
+    pub depth: usize,
+    pub prefix: Hash,
+    pub left: CausalSetCommitment,
+    pub right: CausalSetCommitment,
+}
+
 /// A verified `causal_keys` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CausalSubtreeAnswer {
     pub kind: SubtreeAnswerKind,
     pub keys: Vec<CausalKeyDepth>,
+    pub branches: Vec<CausalBranch>,
 }
 
 #[allow(clippy::arithmetic_side_effects)] // callers keep bit below 256
@@ -885,6 +895,7 @@ fn verify_subtree_keys(
     Ok(CausalSubtreeAnswer {
         kind: SubtreeAnswerKind::Keys,
         keys: entries,
+        branches: Vec::new(),
     })
 }
 
@@ -898,6 +909,7 @@ fn verify_subtree_branches(
         (handle.reference.root, handle.reference.count),
         (handle.bits, handle.prefix),
     );
+    let mut branches = Vec::new();
     let mut at = 0_usize;
     let mut parsed_any = false;
     while at < data.len() || !parsed_any {
@@ -932,6 +944,18 @@ fn verify_subtree_branches(
             .checked_add(right_count)
             .ok_or(TransportError::BadResponse)?;
         let hash = branch_hash(depth, &prefix, &left, left_count, &right, right_count);
+        branches.push(CausalBranch {
+            depth,
+            prefix,
+            left: CausalSetCommitment {
+                root: left,
+                count: left_count,
+            },
+            right: CausalSetCommitment {
+                root: right,
+                count: right_count,
+            },
+        });
         let (bits, low) = trusted
             .remove(&(hash, count))
             .ok_or(TransportError::BadResponse)?;
@@ -955,6 +979,7 @@ fn verify_subtree_branches(
     Ok(CausalSubtreeAnswer {
         kind: SubtreeAnswerKind::Branches,
         keys: Vec::new(),
+        branches,
     })
 }
 
@@ -1042,4 +1067,444 @@ pub fn parse_causal_subtree_result(
     };
     let raw = decode_raw_b64(encoded).ok_or(TransportError::BadResponse)?;
     Ok((Some(raw), false))
+}
+
+
+// --- copying and provider recovery -----------------------------------------
+
+/// A subtree a partial server still lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CausalSubtreeWant {
+    pub reference: CausalSetCommitment,
+    pub bits: usize,
+    pub prefix: Hash,
+    pub max_list: u64,
+}
+
+impl CausalSubtreeWant {
+    /// The request handle for this subtree.
+    #[must_use]
+    pub fn handle(&self) -> CausalKeysHandle {
+        CausalKeysHandle {
+            bits: self.bits,
+            prefix: self.prefix,
+            reference: self.reference,
+            max_list: self.max_list,
+        }
+    }
+
+    /// Whether the answer is expected to be a `keys` or `branches` body.
+    #[must_use]
+    pub fn kind(&self) -> SubtreeAnswerKind {
+        if self.reference.count <= self.max_list {
+            SubtreeAnswerKind::Keys
+        } else {
+            SubtreeAnswerKind::Branches
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryNode {
+    Leaf,
+    Branch {
+        depth: usize,
+        prefix: Hash,
+        left: CausalSetCommitment,
+        right: CausalSetCommitment,
+    },
+}
+
+/// Verified causal-trie nodes copied from providers.
+///
+/// The store is the only recovery state: a restart keeps what was already
+/// verified, and `wanted_subtrees` works out what is still missing.
+#[derive(Default)]
+pub struct CausalRecovery {
+    nodes: BTreeMap<Hash, RecoveryNode>,
+}
+
+impl CausalRecovery {
+    /// An empty recovery store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of verified trie nodes held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether no nodes are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Whether every node below `reference` is held.
+    #[must_use]
+    pub fn whole(&self, reference: CausalSetCommitment) -> bool {
+        if reference.count == 0 {
+            return true;
+        }
+        match self.nodes.get(&reference.root) {
+            Some(RecoveryNode::Leaf) => reference.count == 1,
+            Some(RecoveryNode::Branch { left, right, .. }) => {
+                self.whole(*left) && self.whole(*right)
+            }
+            None => false,
+        }
+    }
+
+    /// The subtrees to ask for under an accepted event's causal set, deepest
+    /// first, matching the `wanted` walk in the transport model.
+    #[must_use]
+    pub fn wanted_subtrees(
+        &self,
+        anchor: CausalSetCommitment,
+        limit: u64,
+    ) -> Vec<CausalSubtreeWant> {
+        let mut out = Vec::new();
+        let mut todo = vec![(anchor, 0_usize, [0_u8; 32])];
+        while let Some((reference, bits, low)) = todo.pop() {
+            if reference.count == 0 || self.whole(reference) {
+                continue;
+            }
+            if reference.count > limit {
+                if let Some(RecoveryNode::Branch {
+                    depth,
+                    prefix,
+                    left,
+                    right,
+                }) = self.nodes.get(&reference.root).copied()
+                {
+                    let mut right_prefix = prefix;
+                    if key_bit(&right_prefix, depth) == 0 {
+                        right_prefix[depth / 8] |= 1 << (7 - depth % 8);
+                    }
+                    let child_bits = depth + 1;
+                    todo.push((right, child_bits, right_prefix));
+                    todo.push((left, child_bits, prefix));
+                    continue;
+                }
+            }
+            out.push(CausalSubtreeWant {
+                reference,
+                bits,
+                prefix: mask_prefix(&low, bits),
+                max_list: limit,
+            });
+        }
+        out
+    }
+
+    /// Verify one subtree answer and store it only if it matches the handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`verify_causal_subtree`].
+    pub fn accept_subtree(
+        &mut self,
+        want: &CausalSubtreeWant,
+        kind: SubtreeAnswerKind,
+        data: &[u8],
+    ) -> Result<(), TransportError> {
+        let answer = verify_causal_subtree(&want.handle(), kind, data)?;
+        match answer.kind {
+            SubtreeAnswerKind::Keys => {
+                let (root, count) = self.store_keys(&answer.keys);
+                if root != want.reference.root || count != want.reference.count {
+                    return Err(TransportError::BadResponse);
+                }
+            }
+            SubtreeAnswerKind::Branches => {
+                for branch in &answer.branches {
+                    let hash = branch_hash(
+                        branch.depth,
+                        &branch.prefix,
+                        &branch.left.root,
+                        branch.left.count,
+                        &branch.right.root,
+                        branch.right.count,
+                    );
+                    self.nodes.insert(
+                        hash,
+                        RecoveryNode::Branch {
+                            depth: branch.depth,
+                            prefix: branch.prefix,
+                            left: branch.left,
+                            right: branch.right,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn store_keys(&mut self, entries: &[CausalKeyDepth]) -> (Hash, u64) {
+        if entries.len() == 1 {
+            let entry = entries[0];
+            let hash = leaf_hash(&entry.key, entry.depth);
+            self.nodes.insert(hash, RecoveryNode::Leaf);
+            return (hash, 1);
+        }
+        let depth = first_diff(&entries[0].key, &last_key(entries));
+        let at = entries
+            .iter()
+            .position(|entry| key_bit(&entry.key, depth) != 0)
+            .unwrap_or(entries.len());
+        let (left_root, left_count) = self.store_keys(&entries[..at]);
+        let (right_root, right_count) = self.store_keys(&entries[at..]);
+        let prefix = mask_prefix(&entries[0].key, depth);
+        let hash = branch_hash(
+            depth,
+            &prefix,
+            &left_root,
+            left_count,
+            &right_root,
+            right_count,
+        );
+        let count = left_count.saturating_add(right_count);
+        self.nodes.insert(
+            hash,
+            RecoveryNode::Branch {
+                depth,
+                prefix,
+                left: CausalSetCommitment {
+                    root: left_root,
+                    count: left_count,
+                },
+                right: CausalSetCommitment {
+                    root: right_root,
+                    count: right_count,
+                },
+            },
+        );
+        (hash, count)
+    }
+}
+
+/// One server that can answer `causal_keys` subtree requests.
+pub trait CausalKeysProvider {
+    /// Return `None` when the provider lacks the subtree, or the verified
+    /// answer kind and raw body. Malformed answers are `BadResponse`.
+    fn fetch_subtree(
+        &mut self,
+        handle: &CausalKeysHandle,
+    ) -> Result<Option<(SubtreeAnswerKind, Vec<u8>)>, TransportError>;
+}
+
+/// Copy as much as possible of `anchor` from the providers in order.
+///
+/// Each provider is tried until one gives a valid answer; malformed answers
+/// are dropped and the next provider is tried. Returns the number of verified
+/// subtrees added to `self`.
+///
+/// # Errors
+///
+/// Propagates [`TransportError::InvalidEvent`] when verified data proves the
+/// anchor false. Missing data and malformed answers leave the store untouched.
+pub fn recover_from_providers(
+    store: &mut CausalRecovery,
+    anchor: CausalSetCommitment,
+    limit: u64,
+    providers: &mut [&mut dyn CausalKeysProvider],
+) -> Result<usize, TransportError> {
+    let mut stored = 0;
+    loop {
+        let wants = store.wanted_subtrees(anchor, limit);
+        if wants.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for want in &wants {
+            let handle = want.handle();
+            for provider in providers.iter_mut() {
+                let answer = match provider.fetch_subtree(&handle) {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) | Err(TransportError::BadResponse | TransportError::Unavailable) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if answer.0 != want.kind() {
+                    continue;
+                }
+                match store.accept_subtree(want, answer.0, &answer.1) {
+                    Ok(()) => {
+                        stored += 1;
+                        progressed = true;
+                        break;
+                    }
+                    Err(TransportError::BadResponse) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(stored)
+}
+
+
+/// One server that can answer `causal_openings` requests while rebuilding.
+pub trait CausalOpeningsProvider {
+    /// Return `None` when the provider cannot supply the requested page.
+    fn fetch_openings(
+        &mut self,
+        event_ids: &[String],
+        limit: u64,
+    ) -> Result<Option<Vec<Value>>, TransportError>;
+}
+
+impl CausalRecovery {
+    /// Add a complete canonical causal set to the store.
+    pub(crate) fn store_causal_set(&mut self, set: &causal::CausalSet) -> Result<(), TransportError> {
+        let entries: Vec<CausalKeyDepth> = set
+            .entries_with_depth()
+            .into_iter()
+            .map(|(key, depth)| CausalKeyDepth { key, depth })
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (root, count) = self.store_keys(&entries);
+        if root != set.root() || count != set.count() {
+            return Err(TransportError::InvalidEvent);
+        }
+        Ok(())
+    }
+}
+
+/// Rebuild a causal set from the event graph when no provider has the trie.
+///
+/// Missing openings are fetched page by page from the first provider that
+/// returns a valid complete page for the requested event IDs. Each event's
+/// causal set is recomputed from its predecessors' sets; false graph data is
+/// an `InvalidEvent`. On success the requested event's full trie is added to
+/// `store`.
+///
+/// # Errors
+///
+/// Returns `Unavailable` when no provider can close the graph and
+/// `InvalidEvent` when the verified graph commits to inconsistent sets.
+pub fn rebuild_from_providers(
+    room_id: &str,
+    root_event_id: &str,
+    page: u64,
+    providers: &mut [&mut dyn CausalOpeningsProvider],
+    store: &mut CausalRecovery,
+) -> Result<(), TransportError> {
+    let page = usize::try_from(page.max(1)).map_err(|_| TransportError::BadResponse)?;
+    let mut graph: BTreeMap<String, KnownOpening> = BTreeMap::new();
+    let mut need = vec![root_event_id.to_string()];
+    while !need.is_empty() {
+        let batch: Vec<String> = need
+            .iter()
+            .filter(|id| !graph.contains_key(*id))
+            .take(page)
+            .cloned()
+            .collect();
+        if !batch.is_empty() {
+            let mut fetched = None;
+            for provider in providers.iter_mut() {
+                let values = match provider.fetch_openings(&batch, page as u64) {
+                    Ok(Some(values)) => values,
+                    Ok(None) | Err(TransportError::BadResponse | TransportError::Unavailable) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut verified = Vec::with_capacity(values.len());
+                let mut bad = false;
+                let mut invalid = None;
+                for value in &values {
+                    match verify_opening(value, room_id, true) {
+                        Ok(opening) => verified.push(opening),
+                        Err(TransportError::BadResponse) => {
+                            bad = true;
+                            break;
+                        }
+                        Err(error) => {
+                            invalid = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = invalid {
+                    return Err(error);
+                }
+                if bad {
+                    continue;
+                }
+                if !batch
+                    .iter()
+                    .all(|id| verified.iter().any(|opening| &opening.event_id == id))
+                {
+                    continue;
+                }
+                fetched = Some(verified);
+                break;
+            }
+            let Some(verified) = fetched else {
+                return Err(TransportError::Unavailable);
+            };
+            for opening in verified {
+                graph.insert(opening.event_id.clone(), opening);
+            }
+        }
+        let mut next = Vec::new();
+        let mut seen = BTreeSet::new();
+        for opening in graph.values() {
+            for prev in &opening.prev_events {
+                if !graph.contains_key(prev) && seen.insert(prev.clone()) {
+                    next.push(prev.clone());
+                }
+            }
+        }
+        need = next;
+    }
+
+    let mut ordered: Vec<KnownOpening> = graph.values().cloned().collect();
+    ordered.sort_by(|left, right| {
+        left.depth
+            .cmp(&right.depth)
+            .then_with(|| left.event_id.cmp(&right.event_id))
+    });
+    let mut sets: BTreeMap<String, causal::CausalSet> = BTreeMap::new();
+    for opening in &ordered {
+        let mut parents = Vec::with_capacity(opening.prev_events.len());
+        let mut predecessors = Vec::with_capacity(opening.prev_events.len());
+        for prev in &opening.prev_events {
+            let parent = graph
+                .get(prev)
+                .ok_or(TransportError::Unavailable)?;
+            let set = sets
+                .get(prev)
+                .cloned()
+                .ok_or(TransportError::Unavailable)?;
+            let key = prev
+                .strip_prefix('$')
+                .and_then(decode_hash)
+                .ok_or(TransportError::BadResponse)?;
+            parents.push(set);
+            predecessors.push((key, parent.depth));
+        }
+        let computed = causal::CausalSet::from_predecessors_v1(&parents, &predecessors)
+            .map_err(|_| TransportError::InvalidEvent)?;
+        if computed.root() != opening.causal_set.root || computed.count() != opening.causal_set.count
+        {
+            return Err(TransportError::InvalidEvent);
+        }
+        sets.insert(opening.event_id.clone(), computed);
+    }
+    let root = sets
+        .get(root_event_id)
+        .ok_or(TransportError::Unavailable)?;
+    store.store_causal_set(root)
 }

@@ -140,7 +140,7 @@ pub struct Header {
 }
 
 /// The causal-set commitment included in the structural event-root subtree.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CausalSetCommitment {
     /// Root of the event's causal-set Patricia trie.
     pub root: Hash,
@@ -1815,6 +1815,25 @@ pub mod causal {
                 collect_keys(root, &mut keys);
             }
             keys
+        }
+
+        pub(crate) fn entries_with_depth(&self) -> Vec<(Hash, u64)> {
+            fn walk(node: &Node, out: &mut Vec<(Hash, u64)>) {
+                match node {
+                    Node::Leaf {
+                        key, event_depth, ..
+                    } => out.push((*key, *event_depth)),
+                    Node::Branch { left, right, .. } => {
+                        walk(left, out);
+                        walk(right, out);
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(usize::try_from(self.count()).unwrap_or(0));
+            if let Some(root) = self.root.as_deref() {
+                walk(root, &mut out);
+            }
+            out
         }
 
         /// Builds the causal single-key proof for `key`.
