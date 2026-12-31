@@ -8,7 +8,8 @@ use rezzy::unstable::msc4511::merkle::{parse_causal_set_commitment, CausalSetCom
 use rezzy::unstable::msc4511::transport::{
     parse_causal_keys_request, parse_causal_openings_request, parse_causal_subtree_result,
     parse_causal_witness_request, parse_causal_witness_result, verify_causal_subtree,
-    verify_causal_witness, verify_opening, CausalKeysHandle, SubtreeAnswerKind, TransportError,
+    verify_causal_witness, verify_opening, verify_template, CausalKeysHandle, SubtreeAnswerKind,
+    TransportError,
 };
 use rezzy::JsonValue as Value;
 
@@ -329,5 +330,39 @@ fn transport_result_entries() {
         } else {
             assert_eq!(result, Err(TransportError::BadResponse), "{name}");
         }
+    }
+}
+
+
+#[test]
+fn transport_templates() {
+    let data = fixture();
+    let templates = data.get("templates").unwrap();
+    let room_id = text(templates, "room_id");
+    for case in list(templates, "valid") {
+        let name = text(case, "name");
+        let template = case.get("template").unwrap();
+        verify_template(room_id, template, case.get("transition"))
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+    for case in list(templates, "bad") {
+        let name = text(case, "name");
+        let result = verify_template(
+            room_id,
+            case.get("template").unwrap(),
+            case.get("transition"),
+        )
+        .err();
+        assert_eq!(result, Some(TransportError::BadResponse), "{name}");
+    }
+    for case in list(templates, "unavailable") {
+        let name = text(case, "name");
+        let result = verify_template(
+            room_id,
+            case.get("template").unwrap(),
+            case.get("transition"),
+        )
+        .err();
+        assert_eq!(result, Some(TransportError::Unavailable), "{name}");
     }
 }

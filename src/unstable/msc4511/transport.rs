@@ -639,6 +639,16 @@ pub fn verify_template(
         .get(&anchor)
         .filter(|_| prev.contains(&anchor))
         .ok_or(BadResponse)?;
+    let default = prev
+        .iter()
+        .filter_map(|key| known.get(key).map(|opening| (*key, opening.causal_set.count)))
+        .min_by(|(left, left_count), (right, right_count)| {
+            right_count.cmp(left_count).then(left.cmp(right))
+        })
+        .map(|(key, _)| key);
+    if default != Some(anchor) {
+        return Err(BadResponse);
+    }
     let bytes =
         decode_raw_b64(string_field(transition, "witness", BadResponse)?).ok_or(BadResponse)?;
     let proof = CausalMultiproof::decode_v1(&bytes).map_err(|_| BadResponse)?;
