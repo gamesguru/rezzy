@@ -670,10 +670,7 @@ impl Value {
     /// # Errors
     /// Returns [`Error::DepthLimitExceeded`] when `max_depth` containers are
     /// nested, or the same errors as [`Self::parse_bytes`].
-    pub fn parse_bytes_with_max_depth(
-        input: &[u8],
-        max_depth: usize,
-    ) -> Result<Self, Error> {
+    pub fn parse_bytes_with_max_depth(input: &[u8], max_depth: usize) -> Result<Self, Error> {
         parse_iterative(input, max_depth, false)
     }
 }

@@ -333,7 +333,6 @@ fn transport_result_entries() {
     }
 }
 
-
 #[test]
 fn transport_templates() {
     let data = fixture();

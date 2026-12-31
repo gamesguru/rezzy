@@ -641,7 +641,11 @@ pub fn verify_template(
         .ok_or(BadResponse)?;
     let default = prev
         .iter()
-        .filter_map(|key| known.get(key).map(|opening| (*key, opening.causal_set.count)))
+        .filter_map(|key| {
+            known
+                .get(key)
+                .map(|opening| (*key, opening.causal_set.count))
+        })
         .min_by(|(left, left_count), (right, right_count)| {
             right_count.cmp(left_count).then(left.cmp(right))
         })
@@ -965,9 +969,10 @@ fn verify_subtree_branches(
         let left_prefix = mask_prefix(&prefix, depth);
         let mut right_prefix = left_prefix;
         if key_bit(&left_prefix, depth) == 0 {
-            right_prefix[depth / 8] |= 1 << (7 - depth % 8);
+            let bit = 7_usize.saturating_sub(depth % 8);
+            right_prefix[depth / 8] |= 1 << bit;
         }
-        let child_bits = depth + 1;
+        let child_bits = depth.checked_add(1).ok_or(TransportError::BadResponse)?;
         if left_count > handle.max_list {
             trusted.insert((left, left_count), (child_bits, left_prefix));
         }
@@ -1068,7 +1073,6 @@ pub fn parse_causal_subtree_result(
     let raw = decode_raw_b64(encoded).ok_or(TransportError::BadResponse)?;
     Ok((Some(raw), false))
 }
-
 
 // --- copying and provider recovery -----------------------------------------
 
@@ -1182,9 +1186,10 @@ impl CausalRecovery {
                 {
                     let mut right_prefix = prefix;
                     if key_bit(&right_prefix, depth) == 0 {
-                        right_prefix[depth / 8] |= 1 << (7 - depth % 8);
+                        let bit = 7_usize.saturating_sub(depth % 8);
+                        right_prefix[depth / 8] |= 1 << bit;
                     }
-                    let child_bits = depth + 1;
+                    let child_bits = depth.saturating_add(1);
                     todo.push((right, child_bits, right_prefix));
                     todo.push((left, child_bits, prefix));
                     continue;
@@ -1291,6 +1296,12 @@ impl CausalRecovery {
 pub trait CausalKeysProvider {
     /// Return `None` when the provider lacks the subtree, or the verified
     /// answer kind and raw body. Malformed answers are `BadResponse`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::BadResponse`] for a malformed answer, or
+    /// another [`TransportError`] when the provider cannot complete the
+    /// request.
     fn fetch_subtree(
         &mut self,
         handle: &CausalKeysHandle,
@@ -1313,7 +1324,7 @@ pub fn recover_from_providers(
     limit: u64,
     providers: &mut [&mut dyn CausalKeysProvider],
 ) -> Result<usize, TransportError> {
-    let mut stored = 0;
+    let mut stored = 0_usize;
     loop {
         let wants = store.wanted_subtrees(anchor, limit);
         if wants.is_empty() {
@@ -1335,11 +1346,11 @@ pub fn recover_from_providers(
                 }
                 match store.accept_subtree(want, answer.0, &answer.1) {
                     Ok(()) => {
-                        stored += 1;
+                        stored = stored.saturating_add(1);
                         progressed = true;
                         break;
                     }
-                    Err(TransportError::BadResponse) => continue,
+                    Err(TransportError::BadResponse) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -1351,10 +1362,15 @@ pub fn recover_from_providers(
     Ok(stored)
 }
 
-
 /// One server that can answer `causal_openings` requests while rebuilding.
 pub trait CausalOpeningsProvider {
     /// Return `None` when the provider cannot supply the requested page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::BadResponse`] for a malformed page, or
+    /// another [`TransportError`] when the provider cannot complete the
+    /// request.
     fn fetch_openings(
         &mut self,
         event_ids: &[String],
@@ -1364,7 +1380,10 @@ pub trait CausalOpeningsProvider {
 
 impl CausalRecovery {
     /// Add a complete canonical causal set to the store.
-    pub(crate) fn store_causal_set(&mut self, set: &causal::CausalSet) -> Result<(), TransportError> {
+    pub(crate) fn store_causal_set(
+        &mut self,
+        set: &causal::CausalSet,
+    ) -> Result<(), TransportError> {
         let entries: Vec<CausalKeyDepth> = set
             .entries_with_depth()
             .into_iter()
@@ -1379,6 +1398,53 @@ impl CausalRecovery {
         }
         Ok(())
     }
+}
+
+fn fetch_openings_page(
+    room_id: &str,
+    batch: &[String],
+    limit: u64,
+    providers: &mut [&mut dyn CausalOpeningsProvider],
+) -> Result<Vec<KnownOpening>, TransportError> {
+    for provider in providers.iter_mut() {
+        let values = match provider.fetch_openings(batch, limit) {
+            Ok(Some(values)) => values,
+            Ok(None) | Err(TransportError::BadResponse | TransportError::Unavailable) => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut verified = Vec::with_capacity(values.len());
+        let mut bad = false;
+        let mut invalid = None;
+        for value in &values {
+            match verify_opening(value, room_id, true) {
+                Ok(opening) => verified.push(opening),
+                Err(TransportError::BadResponse) => {
+                    bad = true;
+                    break;
+                }
+                Err(error) => {
+                    invalid = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = invalid {
+            return Err(error);
+        }
+        if bad {
+            continue;
+        }
+        if !batch
+            .iter()
+            .all(|id| verified.iter().any(|opening| &opening.event_id == id))
+        {
+            continue;
+        }
+        return Ok(verified);
+    }
+    Err(TransportError::Unavailable)
 }
 
 /// Rebuild a causal set from the event graph when no provider has the trie.
@@ -1411,49 +1477,7 @@ pub fn rebuild_from_providers(
             .cloned()
             .collect();
         if !batch.is_empty() {
-            let mut fetched = None;
-            for provider in providers.iter_mut() {
-                let values = match provider.fetch_openings(&batch, page as u64) {
-                    Ok(Some(values)) => values,
-                    Ok(None) | Err(TransportError::BadResponse | TransportError::Unavailable) => {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut verified = Vec::with_capacity(values.len());
-                let mut bad = false;
-                let mut invalid = None;
-                for value in &values {
-                    match verify_opening(value, room_id, true) {
-                        Ok(opening) => verified.push(opening),
-                        Err(TransportError::BadResponse) => {
-                            bad = true;
-                            break;
-                        }
-                        Err(error) => {
-                            invalid = Some(error);
-                            break;
-                        }
-                    }
-                }
-                if let Some(error) = invalid {
-                    return Err(error);
-                }
-                if bad {
-                    continue;
-                }
-                if !batch
-                    .iter()
-                    .all(|id| verified.iter().any(|opening| &opening.event_id == id))
-                {
-                    continue;
-                }
-                fetched = Some(verified);
-                break;
-            }
-            let Some(verified) = fetched else {
-                return Err(TransportError::Unavailable);
-            };
+            let verified = fetch_openings_page(room_id, &batch, page as u64, providers)?;
             for opening in verified {
                 graph.insert(opening.event_id.clone(), opening);
             }
@@ -1481,13 +1505,8 @@ pub fn rebuild_from_providers(
         let mut parents = Vec::with_capacity(opening.prev_events.len());
         let mut predecessors = Vec::with_capacity(opening.prev_events.len());
         for prev in &opening.prev_events {
-            let parent = graph
-                .get(prev)
-                .ok_or(TransportError::Unavailable)?;
-            let set = sets
-                .get(prev)
-                .cloned()
-                .ok_or(TransportError::Unavailable)?;
+            let parent = graph.get(prev).ok_or(TransportError::Unavailable)?;
+            let set = sets.get(prev).cloned().ok_or(TransportError::Unavailable)?;
             let key = prev
                 .strip_prefix('$')
                 .and_then(decode_hash)
@@ -1497,14 +1516,13 @@ pub fn rebuild_from_providers(
         }
         let computed = causal::CausalSet::from_predecessors_v1(&parents, &predecessors)
             .map_err(|_| TransportError::InvalidEvent)?;
-        if computed.root() != opening.causal_set.root || computed.count() != opening.causal_set.count
+        if computed.root() != opening.causal_set.root
+            || computed.count() != opening.causal_set.count
         {
             return Err(TransportError::InvalidEvent);
         }
         sets.insert(opening.event_id.clone(), computed);
     }
-    let root = sets
-        .get(root_event_id)
-        .ok_or(TransportError::Unavailable)?;
+    let root = sets.get(root_event_id).ok_or(TransportError::Unavailable)?;
     store.store_causal_set(root)
 }

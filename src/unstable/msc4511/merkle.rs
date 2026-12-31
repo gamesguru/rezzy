@@ -1157,6 +1157,7 @@ pub mod causal {
     const CAUSAL_BRANCH_DST: &[u8] = b"msc4511:causal-branch:blake3:v1";
 
     type NodePtr = Arc<Node>;
+    type KeyEntry = (Hash, u64);
 
     /// Whether a causal set uses legacy unannotated leaves or the canonical
     /// MSC4511C depth-annotated leaf hash.
@@ -5096,7 +5097,7 @@ pub mod causal {
                 let prefix = mask_prefix(&representative, depth);
                 // Queries routed here may diverge from this branch above its
                 // split bit; they are inserted around the rebuilt branch.
-                let (inside, outside): (Vec<(Hash, u64)>, Vec<(Hash, u64)>) = keys
+                let (inside, outside): (Vec<KeyEntry>, Vec<KeyEntry>) = keys
                     .iter()
                     .partition(|(key, _)| mask_prefix(key, depth) == prefix);
                 let split = inside.partition_point(|(key, _)| key_bit(key, depth) == 0);
